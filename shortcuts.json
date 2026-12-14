@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "id": "AlternarRastreador",
+      "type": "ExecuteFunction",
+      "name": "Abrir/fechar o Rastreador de Fórmulas"
+    }
+  ],
+  "shortcuts": [
+    {
+      "action": "AlternarRastreador",
+      "key": {
+        "default": "Ctrl+Shift+T",
+        "mac": "Ctrl+Shift+T"
+      }
+    }
+  ]
+}

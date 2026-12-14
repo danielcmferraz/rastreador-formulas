@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rastreador de Fórmulas</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f1f1f; --muted: #6b6b6b; --line: #e3e3e3;
+    --hover: #f2f6f3; --accent: #107c41; --accent-soft: #e6f2eb; --warn: #9a5b00; --err: #b3261e;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1e1e1e; --fg: #ececec; --muted: #a0a0a0; --line: #3a3a3a;
+            --hover: #2a302c; --accent: #4cc285; --accent-soft: #22362a; --warn: #e3a64a; --err: #ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 12px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  .bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  .bar button { border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 4px; padding: 3px 8px; cursor: pointer; font-size: 13px; }
+  .bar button:hover:not(:disabled) { background: var(--hover); }
+  .bar button:disabled { opacity: .4; cursor: default; }
+  .bar .spacer { flex: 1; }
+  .toggle { display: flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; user-select: none; }
+  #card { padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  #card .addr { font-weight: 600; font-size: 13px; }
+  #card .addr .sheet { color: var(--muted); font-weight: 400; }
+  #card .val { margin-top: 2px; }
+  #card .val b { font-family: var(--mono); font-weight: 500; }
+  #card .formula { margin-top: 6px; font-family: var(--mono); font-size: 11.5px; background: var(--accent-soft); padding: 6px; border-radius: 4px; white-space: pre-wrap; word-break: break-all; }
+  #card .const { margin-top: 4px; color: var(--muted); font-style: italic; }
+  #card .ext { margin-top: 6px; color: var(--warn); font-size: 11px; }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); }
+  .tabs button { flex: 1; border: 0; background: none; color: var(--muted); padding: 7px 0; cursor: pointer; border-bottom: 2px solid transparent; font-size: 12px; }
+  .tabs button.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+  .tabs .cnt { display: inline-block; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--line); color: var(--fg); font-size: 10px; margin-left: 3px; }
+  #list { padding: 4px 0 20px; }
+  .node > .row { display: grid; grid-template-columns: 14px auto 1fr; gap: 4px 6px; align-items: baseline; padding: 3px 8px; cursor: pointer; outline: none; }
+  .node > .row:hover, .node > .row:focus { background: var(--hover); }
+  .node > .row:focus { box-shadow: inset 2px 0 0 var(--accent); }
+  .tw { color: var(--muted); font-size: 10px; text-align: center; user-select: none; }
+  .tw.leaf { visibility: hidden; }
+  .ref { color: var(--accent); font-weight: 600; white-space: nowrap; }
+  .ref .sheet { font-weight: 400; color: var(--muted); }
+  .v { font-family: var(--mono); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .f { grid-column: 2 / 4; font-family: var(--mono); font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .children { margin-left: 14px; border-left: 1px dotted var(--line); }
+  .note { padding: 6px 10px; color: var(--muted); }
+  .note.err { color: var(--err); }
+  .hint { padding: 10px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--line); }
+  #hlBar { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 8px 2px; }
+  #hlBar:empty { display: none; }
+  #hlBar button { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--fg); border-radius: 12px; padding: 2px 10px; cursor: pointer; font-size: 11.5px; }
+  #hlBar button:hover { background: var(--hover); }
+  #hlBar button.main { font-weight: 600; }
+  kbd { font-family: var(--mono); font-size: 10px; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <button id="btnBack" title="Voltar para a célula anterior (Backspace)" disabled>←</button>
+    <button id="btnOrigin" title="Voltar à célula de origem" disabled>⤒</button>
+    <button id="btnRefresh" title="Rastrear a célula selecionada agora">↻</button>
+    <span class="spacer"></span>
+    <label class="toggle" title="Ao navegar pelo painel, seleciona junto as células ligadas (não altera o arquivo)"><input type="checkbox" id="chkHl" checked> Destacar</label>
+    <label class="toggle" title="Quando ligado, o painel acompanha a célula selecionada no Excel"><input type="checkbox" id="chkFollow" checked> Seguir seleção</label>
+  </div>
+
+  <div id="card"><div class="note">Carregando…</div></div>
+
+  <div class="tabs">
+    <button data-tab="prec" class="active">Precedentes <span class="cnt" id="cntPrec">–</span></button>
+    <button data-tab="dep">Dependentes <span class="cnt" id="cntDep">–</span></button>
+  </div>
+
+  <div id="hlBar"></div>
+  <div id="list"></div>
+
+  <div class="hint">
+    Clique num endereço para ir até ele. <kbd>▸</kbd> abre o próximo nível. Com <b>Destacar</b> ligado, ao navegar pelo painel as células ligadas ficam selecionadas junto (nada é alterado no arquivo).
+    <kbd>Control</kbd><kbd>Shift</kbd><kbd>T</kbd> abre/fecha o painel. No painel: <kbd>↑</kbd><kbd>↓</kbd> mover, <kbd>Enter</kbd> ir, <kbd>→</kbd><kbd>←</kbd> abrir/fechar, <kbd>Backspace</kbd> voltar.
+  </div>
+
+<script>
+"use strict";
+
+/* ---------- Configuração ---------- */
+const MAX_RANGE_CELLS = 5000;   // máximo de células lidas ao abrir um intervalo
+const MAX_CHILDREN = 300;       // máximo de itens exibidos por nível
+const MAX_DEPTH = 15;           // profundidade máxima da árvore
+
+/* ---------- Estado ---------- */
+const S = {
+  follow: true,
+  tab: "prec",
+  current: null,          // {address, formula, text}
+  history: [],            // endereços visitados via painel
+  data: { prec: null, dep: null },
+  sup: { prec: false, dep: false },
+  busy: false, pending: false,
+  autoHl: true,           // destacar as células ligadas ao navegar
+  ignoreSelUntil: 0       // ignora eventos de seleção causados pelo próprio "Destacar"
+};
+
+/* ---------- Utilidades ---------- */
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function splitAddress(addr) {
+  const i = addr.lastIndexOf("!");
+  if (i < 0) return { prefix: "", sheet: "", ref: addr };
+  const prefix = addr.slice(0, i);
+  let sheet = prefix;
+  if (sheet.startsWith("'") && sheet.endsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'");
+  return { prefix, sheet, ref: addr.slice(i + 1) };
+}
+
+function rangeFrom(ctx, addr) {
+  const { sheet, ref } = splitAddress(addr);
+  return sheet ? ctx.workbook.worksheets.getItem(sheet).getRange(ref) : ctx.workbook.worksheets.getActiveWorksheet().getRange(ref);
+}
+
+function colLetter(n) { // 0-based
+  let s = "";
+  n += 1;
+  while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+
+function isFormula(f) { return typeof f === "string" && f.startsWith("="); }
+
+function addrHtml(addr) {
+  const { sheet, ref } = splitAddress(addr);
+  const curSheet = S.current ? splitAddress(S.current.address).sheet : "";
+  if (sheet && sheet !== curSheet) return `<span class="sheet">${esc(sheet)}!</span>${esc(ref)}`;
+  return esc(ref);
+}
+
+function externalRefs(formula) {
+  if (!isFormula(formula) || formula.indexOf("[") < 0) return [];
+  const re = /(?:'[^']*\[[^\]]+\][^']*'|\[[^\]]+\][^!\s,()+\-*/^&=<>;]*)![$A-Za-z0-9:]+/g;
+  return [...new Set(formula.match(re) || [])];
+}
+
+function isNotFound(e) {
+  return e && (e.code === "ItemNotFound" || (e.debugInfo && e.debugInfo.code === "ItemNotFound"));
+}
+
+/* ---------- Leitura do Excel ---------- */
+async function readCell(addr) {
+  return Excel.run(async (ctx) => {
+    const r = addr ? rangeFrom(ctx, addr) : ctx.workbook.getActiveCell();
+    r.load("address,formulas,text");
+    await ctx.sync();
+    // se for um intervalo (célula mesclada etc.), usa o canto superior esquerdo
+    const a = r.address.includes(":") ? r.address.split(":")[0] : r.address;
+    return { address: a, formula: String(r.formulas[0][0]), text: r.text[0][0] };
+  });
+}
+
+async function getRefs(addr, kind) {
+  if (!S.sup[kind]) return { unsupported: true, items: [] };
+  try {
+    return await Excel.run(async (ctx) => {
+      const r = rangeFrom(ctx, addr);
+      const w = kind === "prec" ? r.getDirectPrecedents() : r.getDirectDependents();
+      w.ranges.load("items/address,items/cellCount");
+      await ctx.sync();
+      const items = w.ranges.items.map(x => ({ address: x.address, count: x.cellCount }));
+      const singles = items.filter(i => i.count === 1).slice(0, MAX_CHILDREN);
+      const loaded = singles.map(i => { const rg = rangeFrom(ctx, i.address); rg.load("formulas,text"); return [i, rg]; });
+      await ctx.sync();
+      loaded.forEach(([i, rg]) => { i.formula = String(rg.formulas[0][0]); i.text = rg.text[0][0]; });
+      return { items };
+    });
+  } catch (e) {
+    if (isNotFound(e)) return { items: [] };
+    console.error(e);
+    return { items: [], error: e.message || String(e) };
+  }
+}
+
+async function getRangeCells(addr) {
+  return Excel.run(async (ctx) => {
+    const { prefix, sheet } = splitAddress(addr);
+    const ws = sheet ? ctx.workbook.worksheets.getItem(sheet) : ctx.workbook.worksheets.getActiveWorksheet();
+    const r = rangeFrom(ctx, addr);
+    const used = ws.getUsedRangeOrNullObject();
+    used.load("address");
+    await ctx.sync();
+    if (used.isNullObject) return { items: [] };
+    const clip = r.getIntersectionOrNullObject(used);
+    clip.load("cellCount");
+    await ctx.sync();
+    if (clip.isNullObject) return { items: [] };
+    if (clip.cellCount > MAX_RANGE_CELLS) return { items: [], tooBig: clip.cellCount };
+    clip.load("rowIndex,columnIndex,formulas,text");
+    await ctx.sync();
+    const items = [];
+    for (let i = 0; i < clip.formulas.length; i++) {
+      for (let j = 0; j < clip.formulas[i].length; j++) {
+        const f = clip.formulas[i][j];
+        if (f === "" || f === null) continue;
+        items.push({
+          address: (prefix ? prefix + "!" : "") + colLetter(clip.columnIndex + j) + (clip.rowIndex + i + 1),
+          count: 1, formula: String(f), text: clip.text[i][j]
+        });
+      }
+    }
+    return { items };
+  });
+}
+
+/* ---------- Navegação ---------- */
+async function goTo(addr) {
+  await Excel.run(async (ctx) => {
+    const { sheet, ref } = splitAddress(addr);
+    const ws = sheet ? ctx.workbook.worksheets.getItem(sheet) : ctx.workbook.worksheets.getActiveWorksheet();
+    ws.activate();
+    ws.getRange(ref).select();
+    await ctx.sync();
+  });
+}
+
+/* Navegação pelo painel: rastreia a célula de destino e já seleciona,
+   junto com ela, as células ligadas na mesma aba (destaque automático). */
+async function jump(addr) {
+  if (!S.follow) { await goTo(addr); return; }   // painel fixo: só move a seleção
+  S.ignoreSelUntil = Date.now() + 5000;
+  try {
+    await traceAddress(addr);
+    await selectWithRefs(S.current.address);
+  } finally {
+    S.ignoreSelUntil = Date.now() + 400;
+  }
+}
+
+async function navigate(addr) {
+  try {
+    if (S.current && S.current.address !== addr) S.history.push(S.current.address);
+    updateButtons();
+    await jump(addr);
+  } catch (e) { showErr(e); }
+}
+
+async function back() {
+  if (!S.history.length) return;
+  const prev = S.history.pop();
+  updateButtons();
+  try { await jump(prev); if (!S.follow) await traceAddress(prev); } catch (e) { showErr(e); }
+}
+
+async function toOrigin() {
+  if (!S.history.length) return;
+  const first = S.history[0];
+  S.history = [];
+  updateButtons();
+  try { await jump(first); if (!S.follow) await traceAddress(first); } catch (e) { showErr(e); }
+}
+
+/* ---------- Destaque (seleção múltipla, sem alterar o arquivo) ---------- */
+function groupBySheet(items) {
+  const groups = new Map(); // sheet -> refs[]
+  items.forEach(it => {
+    const { sheet, ref } = splitAddress(it.address);
+    if (!groups.has(sheet)) groups.set(sheet, []);
+    groups.get(sheet).push(ref);
+  });
+  return groups;
+}
+
+/* Seleciona a célula + as ligadas a ela na mesma aba. A célula vai primeiro
+   para continuar sendo a célula ativa. */
+async function selectWithRefs(addr) {
+  const { sheet, ref } = splitAddress(addr);
+  const d = S.data[S.tab];
+  const refs = (S.autoHl && d) ? (groupBySheet(d.items).get(sheet) || []).filter(r => r !== ref) : [];
+  S.ignoreSelUntil = Date.now() + 5000;
+  try {
+    await Excel.run(async (ctx) => {
+      const ws = sheet ? ctx.workbook.worksheets.getItem(sheet) : ctx.workbook.worksheets.getActiveWorksheet();
+      ws.activate();
+      if (refs.length) ws.getRanges([ref, ...refs].join(",")).select();
+      else ws.getRange(ref).select();
+      await ctx.sync();
+    });
+  } finally { S.ignoreSelUntil = Date.now() + 400; }
+}
+
+/* Ir para outra aba e ver lá as células ligadas */
+async function showOnSheet(sheet) {
+  const d = S.data[S.tab];
+  const refs = d ? groupBySheet(d.items).get(sheet) : null;
+  if (!refs) return;
+  try {
+    if (S.current && S.history[S.history.length - 1] !== S.current.address) S.history.push(S.current.address);
+    updateButtons();
+    S.ignoreSelUntil = Date.now() + 5000;
+    await Excel.run(async (ctx) => {
+      const ws = ctx.workbook.worksheets.getItem(sheet);
+      ws.activate();
+      ws.getRanges(refs.join(",")).select();
+      await ctx.sync();
+    });
+  } catch (e) { showErr(e); }
+  finally { S.ignoreSelUntil = Date.now() + 400; }
+}
+
+function renderHighlightBar() {
+  const bar = $("hlBar");
+  bar.innerHTML = "";
+  const d = S.data[S.tab];
+  if (!d || !d.items.length || !S.current) return;
+  const curSheet = splitAddress(S.current.address).sheet;
+  [...groupBySheet(d.items).entries()].filter(([sheet]) => sheet !== curSheet).forEach(([sheet, refs]) => {
+    const b = document.createElement("button");
+    b.textContent = `+${refs.length} em ${sheet} →`;
+    b.title = `Ir para ${sheet} com estas células destacadas`;
+    b.onclick = () => showOnSheet(sheet);
+    bar.appendChild(b);
+  });
+}
+
+/* ---------- Rastreio ---------- */
+async function traceActive() {
+  if (S.busy) { S.pending = true; return; }
+  S.busy = true;
+  try {
+    const cell = await readCell(null);
+    await traceAddress(cell.address, cell);
+  } catch (e) { showErr(e); }
+  finally {
+    S.busy = false;
+    if (S.pending) { S.pending = false; traceActive(); }
+  }
+}
+
+async function traceAddress(addr, cell) {
+  S.current = cell || await readCell(addr);
+  renderCard();
+  $("cntPrec").textContent = "…"; $("cntDep").textContent = "…";
+  $("list").innerHTML = '<div class="note">Rastreando…</div>';
+  const prec = isFormula(S.current.formula) ? await getRefs(S.current.address, "prec") : { items: [] };
+  const dep = await getRefs(S.current.address, "dep");
+  S.data = { prec, dep };
+  renderList();
+}
+
+/* ---------- Renderização ---------- */
+function renderCard() {
+  const c = S.current;
+  const { sheet, ref } = splitAddress(c.address);
+  let h = `<div class="addr"><span class="sheet">${esc(sheet)}!</span>${esc(ref)}</div>`;
+  h += `<div class="val">Valor: <b>${esc(c.text === "" ? "(vazia)" : c.text)}</b></div>`;
+  if (isFormula(c.formula)) {
+    h += `<div class="formula">${esc(c.formula)}</div>`;
+    const ext = externalRefs(c.formula);
+    if (ext.length) h += `<div class="ext">⚠ Referência a outro arquivo (não navegável): ${ext.map(esc).join(", ")}</div>`;
+  } else {
+    h += `<div class="const">${c.formula === "" ? "Célula vazia" : "Constante (sem fórmula)"}</div>`;
+  }
+  $("card").innerHTML = h;
+}
+
+function countLabel(d) {
+  if (!d) return "–";
+  if (d.unsupported) return "n/d";
+  return String(d.items.length);
+}
+
+function renderList() {
+  $("cntPrec").textContent = countLabel(S.data.prec);
+  $("cntDep").textContent = countLabel(S.data.dep);
+  const d = S.data[S.tab];
+  const box = $("list");
+  box.innerHTML = "";
+  renderHighlightBar();
+  if (!d) return;
+  if (d.unsupported) {
+    box.innerHTML = '<div class="note err">Sua versão do Excel não oferece esta função. Atualize o Excel em Ajuda → Verificar Atualizações.</div>';
+    return;
+  }
+  if (d.error) box.insertAdjacentHTML("beforeend", `<div class="note err">${esc(d.error)}</div>`);
+  if (!d.items.length && !d.error) {
+    const msg = S.tab === "prec"
+      ? (isFormula(S.current.formula) ? "Nenhum precedente na pasta de trabalho." : "A célula não tem fórmula.")
+      : "Nenhuma célula depende desta.";
+    box.innerHTML = `<div class="note">${msg}</div>`;
+    return;
+  }
+  const path = new Set([S.current.address]);
+  renderNodes(box, d.items, S.tab, 1, path);
+  const first = box.querySelector(".row");
+  if (first) first.tabIndex = 0;
+}
+
+function renderNodes(container, items, kind, depth, path) {
+  const shown = items.slice(0, MAX_CHILDREN);
+  shown.forEach(it => container.appendChild(makeNode(it, kind, depth, path)));
+  if (items.length > shown.length) {
+    container.insertAdjacentHTML("beforeend", `<div class="note">+ ${items.length - shown.length} itens não exibidos</div>`);
+  }
+}
+
+function makeNode(it, kind, depth, path) {
+  const node = document.createElement("div");
+  node.className = "node";
+  const isRange = it.count > 1;
+  const cyclic = path.has(it.address);
+  const expandable = depth < MAX_DEPTH && !cyclic && (isRange || (kind === "prec" ? isFormula(it.formula) : S.sup.dep));
+
+  const row = document.createElement("div");
+  row.className = "row";
+  row.tabIndex = -1;
+  row.dataset.addr = it.address;
+
+  const val = isRange ? `intervalo · ${it.count.toLocaleString("pt-BR")} células` : (it.text === "" ? "(vazia)" : it.text);
+  let fLine = "";
+  if (!isRange && isFormula(it.formula)) fLine = `<div class="f" title="${esc(it.formula)}">${esc(it.formula)}</div>`;
+  if (cyclic) fLine = `<div class="f">↺ referência circular no caminho</div>`;
+
+  row.innerHTML =
+    `<span class="tw ${expandable ? "" : "leaf"}">▸</span>` +
+    `<span class="ref" title="Ir para ${esc(it.address)}">${addrHtml(it.address)}</span>` +
+    `<span class="v" title="${esc(val)}">${esc(val)}</span>` + fLine;
+  node.appendChild(row);
+
+  const children = document.createElement("div");
+  children.className = "children";
+  children.hidden = true;
+  node.appendChild(children);
+
+  let loaded = false;
+  const tw = row.querySelector(".tw");
+  async function toggle(open) {
+    if (!expandable) return;
+    const willOpen = open === undefined ? children.hidden : open;
+    if (!willOpen) { children.hidden = true; tw.textContent = "▸"; return; }
+    children.hidden = false; tw.textContent = "▾";
+    if (loaded) return;
+    loaded = true;
+    children.innerHTML = '<div class="note">…</div>';
+    try {
+      const res = isRange ? await getRangeCells(it.address) : await getRefs(it.address, kind);
+      children.innerHTML = "";
+      if (res.tooBig) { children.innerHTML = `<div class="note">Intervalo grande demais (${res.tooBig.toLocaleString("pt-BR")} células preenchidas). Clique no endereço para ir até ele.</div>`; return; }
+      if (res.error) children.insertAdjacentHTML("beforeend", `<div class="note err">${esc(res.error)}</div>`);
+      if (!res.items.length && !res.error) { children.innerHTML = `<div class="note">${isRange ? "Intervalo vazio." : "Nenhum."}</div>`; return; }
+      const p = new Set(path); p.add(it.address);
+      renderNodes(children, res.items, kind, depth + 1, p);
+    } catch (e) {
+      children.innerHTML = `<div class="note err">${esc(e.message || e)}</div>`;
+      loaded = false;
+    }
+  }
+  node._toggle = toggle;
+
+  tw.addEventListener("click", (ev) => { ev.stopPropagation(); toggle(); });
+  row.addEventListener("click", () => { focusRow(row); navigate(it.address); });
+  row.addEventListener("keydown", (ev) => onRowKey(ev, row, node));
+  return node;
+}
+
+function visibleRows() {
+  return [...$("list").querySelectorAll(".row")].filter(r => r.offsetParent !== null);
+}
+function focusRow(row) {
+  document.querySelectorAll("#list .row").forEach(r => r.tabIndex = -1);
+  row.tabIndex = 0; row.focus();
+}
+function onRowKey(ev, row, node) {
+  const rows = visibleRows(); const i = rows.indexOf(row);
+  switch (ev.key) {
+    case "ArrowDown": if (rows[i + 1]) focusRow(rows[i + 1]); ev.preventDefault(); break;
+    case "ArrowUp": if (rows[i - 1]) focusRow(rows[i - 1]); ev.preventDefault(); break;
+    case "ArrowRight": node._toggle(true); ev.preventDefault(); break;
+    case "ArrowLeft": {
+      const kids = node.querySelector(".children");
+      if (kids && !kids.hidden) node._toggle(false);
+      else { const parent = node.parentElement.closest(".node"); if (parent) focusRow(parent.querySelector(".row")); }
+      ev.preventDefault(); break;
+    }
+    case "Enter": navigate(row.dataset.addr); ev.preventDefault(); break;
+  }
+}
+
+function updateButtons() {
+  $("btnBack").disabled = !S.history.length;
+  $("btnOrigin").disabled = !S.history.length;
+}
+
+function showErr(e) {
+  console.error(e);
+  $("list").innerHTML = `<div class="note err">Erro: ${esc(e && e.message ? e.message : e)}</div>`;
+}
+
+/* ---------- Eventos ---------- */
+let selTimer = null;
+async function onSelectionChanged() {
+  if (!S.follow) return;
+  if (Date.now() < S.ignoreSelUntil) return;
+  clearTimeout(selTimer);
+  selTimer = setTimeout(traceActive, 150);
+}
+
+function bindUI() {
+  $("btnBack").onclick = back;
+  $("btnOrigin").onclick = toOrigin;
+  $("btnRefresh").onclick = traceActive;
+  $("chkHl").onchange = (e) => { S.autoHl = e.target.checked; if (S.current && S.follow) selectWithRefs(S.current.address).catch(showErr); };
+  $("chkFollow").onchange = (e) => { S.follow = e.target.checked; if (S.follow) traceActive(); };
+  document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+    document.querySelectorAll(".tabs button").forEach(x => x.classList.remove("active"));
+    b.classList.add("active"); S.tab = b.dataset.tab; renderList();
+    if (S.autoHl && S.follow && S.current) selectWithRefs(S.current.address).catch(showErr);
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Backspace" && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { back(); ev.preventDefault(); }
+  });
+}
+
+/* ---------- Atalho de teclado (Control+Shift+T) ---------- */
+S.visible = document.visibilityState !== "hidden";
+function registerShortcut() {
+  try {
+    Office.addin.onVisibilityModeChanged((args) => {
+      S.visible = args.visibilityMode === "Taskpane";
+      if (S.visible) traceActive();
+    });
+  } catch (e) { console.warn(e); }
+  try {
+    Office.actions.associate("AlternarRastreador", async () => {
+      try {
+        if (S.visible) { await Office.addin.hide(); S.visible = false; }
+        else { await Office.addin.showAsTaskpane(); S.visible = true; traceActive(); }
+      } catch (e) { return e.code; }
+    });
+  } catch (e) { console.warn("Atalho indisponível nesta versão do Excel", e); }
+}
+
+Office.onReady(async (info) => {
+  bindUI();
+  registerShortcut();
+  if (info.host !== Office.HostType.Excel) { $("card").innerHTML = '<div class="note">Abra este painel dentro do Excel.</div>'; return; }
+  S.sup.prec = Office.context.requirements.isSetSupported("ExcelApi", "1.12");
+  S.sup.dep = Office.context.requirements.isSetSupported("ExcelApi", "1.13");
+  if (!S.sup.prec) {
+    $("card").innerHTML = '<div class="note err">Esta versão do Excel é antiga demais para rastrear fórmulas. Atualize o Excel (Ajuda → Verificar Atualizações).</div>';
+    return;
+  }
+  try {
+    await Excel.run(async (ctx) => { ctx.workbook.onSelectionChanged.add(onSelectionChanged); await ctx.sync(); });
+  } catch (e) { console.error(e); }
+  traceActive();
+});
+</script>
+</body>
+</html>
