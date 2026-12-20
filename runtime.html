@@ -233,6 +233,8 @@ Office.onReady(async () => {
   S.sup.prec = Office.context.requirements.isSetSupported("ExcelApi", "1.12");
   S.sup.dep = Office.context.requirements.isSetSupported("ExcelApi", "1.13");
   Office.actions.associate("AbrirPopup", togglePopup);
+  // Carrega o add-in junto com o Excel, para o atalho funcionar desde o início
+  try { await Office.addin.setStartupBehavior(Office.StartupBehavior.load); } catch (e) { console.warn(e); }
   try {
     await Excel.run(async (ctx) => {
       ctx.workbook.onSelectionChanged.add(onUserMoved);

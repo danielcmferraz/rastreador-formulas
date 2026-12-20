@@ -11,7 +11,7 @@
       "action": "AbrirPopup",
       "key": {
         "default": "Ctrl+Shift+T",
-        "mac": "Ctrl+Shift+T"
+        "mac": "Command+Alt+T"
       }
     }
   ]
