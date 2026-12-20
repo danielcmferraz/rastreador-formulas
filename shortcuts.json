@@ -1,14 +1,14 @@
 {
   "actions": [
     {
-      "id": "AlternarRastreador",
+      "id": "AbrirPopup",
       "type": "ExecuteFunction",
-      "name": "Abrir/fechar o Rastreador de Fórmulas"
+      "name": "Abrir/fechar o popup do Rastreador de Fórmulas"
     }
   ],
   "shortcuts": [
     {
-      "action": "AlternarRastreador",
+      "action": "AbrirPopup",
       "key": {
         "default": "Ctrl+Shift+T",
         "mac": "Ctrl+Shift+T"

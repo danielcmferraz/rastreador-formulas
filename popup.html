@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rastreador de Fórmulas</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1d1d1f; --muted: #6e6e73; --line: #e5e5ea; --soft: #f5f5f7;
+    --hover: #f0f4f8; --sel: #e8f0fe; --accent: #0b63ce; --green: #107c41;
+    --neg: #c4291c; --warn: #9a5b00; --chip: #eef3fb;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1e1e1e; --fg: #f2f2f7; --muted: #9a9aa0; --line: #38383a; --soft: #2a2a2c;
+            --hover: #2c3038; --sel: #23344d; --accent: #6aa8ff; --green: #4cc285;
+            --neg: #ff7b6e; --warn: #e3a64a; --chip: #26303e; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 13px/1.4 -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--fg);
+         display: flex; flex-direction: column; overflow: hidden; }
+  .trail { display: flex; align-items: center; gap: 4px; padding: 9px 14px; border-bottom: 1px solid var(--line);
+           font-size: 12px; color: var(--muted); white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .trail a { color: var(--accent); cursor: pointer; text-decoration: none; }
+  .trail a:hover { text-decoration: underline; }
+  .trail .now { color: var(--fg); font-weight: 600; }
+  .trail .sep { opacity: .6; }
+  .trail .esc { margin-left: auto; padding-left: 10px; font-size: 11px; }
+  .head { padding: 12px 14px 10px; }
+  .title { display: flex; align-items: baseline; gap: 8px; }
+  .title .addr { font-size: 16px; font-weight: 600; }
+  .title .sheet { color: var(--muted); font-weight: 400; }
+  .title .val { margin-left: auto; font-family: var(--mono); font-size: 16px; font-weight: 600; }
+  .formula { margin-top: 8px; font-family: var(--mono); font-size: 12.5px; padding: 8px 10px; border-radius: 8px;
+             background: var(--soft); word-break: break-all; white-space: pre-wrap; }
+  .tag { margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .tag.input { display: inline-block; padding: 1px 8px; border-radius: 6px; background: var(--chip); color: var(--accent); }
+  .warn { margin-top: 6px; font-size: 11.5px; color: var(--warn); }
+  .seg { display: flex; gap: 4px; padding: 0 14px 8px; }
+  .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 4px 10px;
+                border-radius: 7px; cursor: pointer; }
+  .seg button.on { background: var(--chip); color: var(--accent); font-weight: 600; }
+  .seg .n { margin-left: 3px; opacity: .8; }
+  #list { flex: 1; overflow-y: auto; border-top: 1px solid var(--line); }
+  .row { display: grid; grid-template-columns: 18px minmax(0,1fr) auto; column-gap: 8px; align-items: baseline;
+         padding: 7px 14px; cursor: pointer; }
+  .row:hover { background: var(--hover); }
+  .row.sel { background: var(--sel); }
+  .row .k { color: var(--muted); font-size: 11px; text-align: right; }
+  .row .ref { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .ref .sh { font-weight: 400; color: var(--muted); }
+  .row .v { font-family: var(--mono); white-space: nowrap; }
+  .neg { color: var(--neg); }
+  .row .f { grid-column: 2 / 4; font-family: var(--mono); font-size: 11px; color: var(--muted);
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .badge { font-size: 10.5px; padding: 0 6px; border-radius: 5px; background: var(--chip); color: var(--accent); margin-left: 6px; font-weight: 400; }
+  .group { padding: 7px 14px 3px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+  .group:hover { color: var(--accent); }
+  .child { padding-left: 26px; }
+  .empty { padding: 18px 14px; color: var(--muted); }
+  .err { padding: 10px 14px; color: var(--neg); font-size: 12px; }
+  .foot { padding: 7px 14px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+  .loading .head, .loading #list { opacity: .55; transition: opacity .15s; }
+</style>
+</head>
+<body>
+  <div class="trail" id="trail"><span>Carregando…</span></div>
+  <div class="head" id="head"></div>
+  <div class="seg">
+    <button id="tPrec" class="on">Precedentes<span class="n" id="nPrec"></span></button>
+    <button id="tDep">Dependentes<span class="n" id="nDep"></span></button>
+  </div>
+  <div id="list"></div>
+  <div class="foot">↑↓ Enter seguir · ⌫ voltar · Tab alterna · 1–9 · Esc</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const isFormula = (f) => typeof f === "string" && f.startsWith("=");
+
+const V = { state: null, tab: "prec", rows: [], sel: 0 };
+
+function splitAddress(addr) {
+  const i = addr.lastIndexOf("!");
+  if (i < 0) return { sheet: "", ref: addr };
+  let sheet = addr.slice(0, i);
+  if (sheet.startsWith("'") && sheet.endsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'");
+  return { sheet, ref: addr.slice(i + 1) };
+}
+function refHtml(addr, baseSheet) {
+  const { sheet, ref } = splitAddress(addr);
+  return sheet && sheet !== baseSheet ? `<span class="sh">${esc(sheet)}!</span>${esc(ref)}` : esc(ref);
+}
+function isNeg(text) { return /^\s*[-(]/.test(String(text)); }
+function hardcodedNumbers(f) {
+  if (!isFormula(f)) return [];
+  const noStr = f.replace(/"[^"]*"/g, '""');
+  const noRefs = noStr.replace(/('[^']+'|[A-Za-z0-9_.\[\]]+)?!?\$?[A-Za-z]{1,3}\$?\d+(:\$?[A-Za-z]{1,3}\$?\d+)?/g, " ");
+  const out = [];
+  const re = /(^|[^A-Za-z_\d.])(\d+(?:\.\d+)?)(?![\dA-Za-z_(])/g;
+  let m;
+  while ((m = re.exec(noRefs))) if (m[2] !== "0" && m[2] !== "1") out.push(m[2].replace(".", ","));
+  return [...new Set(out)];
+}
+function externalRefs(f) {
+  if (!isFormula(f) || f.indexOf("[") < 0) return [];
+  return [...new Set(f.match(/(?:'[^']*\[[^\]]+\][^']*'|\[[^\]]+\][^!\s,()+\-*/^&=<>;]*)![$A-Za-z0-9:]+/g) || [])];
+}
+
+function post(msg) { try { Office.context.ui.messageParent(JSON.stringify(msg)); } catch (e) { console.error(e); } }
+
+/* ---------- desenho ---------- */
+function renderTrail(trail) {
+  const t = $("trail");
+  const parts = trail.map((a, i) => {
+    const base = i > 0 ? splitAddress(trail[i - 1]).sheet : "";
+    const label = i === 0 ? esc(a) : refHtml(a, base);
+    return i === trail.length - 1 ? `<span class="now">${label}</span>` : `<a data-i="${i}">${label}</a>`;
+  });
+  t.innerHTML = parts.join('<span class="sep">›</span>') + '<span class="esc">Esc fecha</span>';
+  t.querySelectorAll("a").forEach((a) => a.onclick = () => goTrail(+a.dataset.i));
+  t.scrollLeft = t.scrollWidth;
+}
+
+function renderHead(cell) {
+  const { sheet, ref } = splitAddress(cell.address);
+  let h = `<div class="title"><span class="addr"><span class="sheet">${esc(sheet)}!</span>${esc(ref)}</span>` +
+          `<span class="val${isNeg(cell.text) ? " neg" : ""}">${esc(cell.text === "" ? "—" : cell.text)}</span></div>`;
+  if (isFormula(cell.formula)) {
+    h += `<div class="formula">${esc(cell.formula)}</div>`;
+    const nums = hardcodedNumbers(cell.formula);
+    if (nums.length) h += `<div class="warn">⚠ Número digitado dentro da fórmula: ${nums.map(esc).join(", ")}</div>`;
+    const ext = externalRefs(cell.formula);
+    if (ext.length) h += `<div class="warn">⚠ Referência a outro arquivo: ${ext.map(esc).join(", ")}</div>`;
+  } else if (cell.formula === "") {
+    h += `<div class="tag">Célula vazia</div>`;
+  } else {
+    h += `<div class="tag input">input · sem fórmula</div>`;
+  }
+  $("head").innerHTML = h;
+}
+
+function renderList() {
+  const st = V.state;
+  const box = $("list");
+  box.innerHTML = "";
+  V.rows = [];
+  if (!st) return;
+  const d = st[V.tab];
+  $("tPrec").classList.toggle("on", V.tab === "prec");
+  $("tDep").classList.toggle("on", V.tab === "dep");
+  $("nPrec").textContent = st.prec.unsupported ? "" : " " + st.prec.items.length;
+  $("nDep").textContent = st.dep.unsupported ? "" : " " + st.dep.items.length;
+
+  if (d.unsupported) { box.innerHTML = '<div class="empty">Esta versão do Excel não oferece esta função.</div>'; return; }
+  if (d.error) box.insertAdjacentHTML("beforeend", `<div class="err">${esc(d.error)}</div>`);
+  if (!d.items.length) {
+    if (!d.error) box.innerHTML = `<div class="empty">${V.tab === "prec"
+      ? (isFormula(st.cell.formula) ? "Nenhum precedente nesta pasta de trabalho." : "A célula não tem fórmula.")
+      : "Nenhuma célula depende desta."}</div>`;
+    return;
+  }
+  const base = splitAddress(st.cell.address).sheet;
+  let n = 0;
+  const addRow = (it, child) => {
+    n++;
+    const el = document.createElement("div");
+    el.className = "row" + (child ? " child" : "");
+    const input = !isFormula(it.formula) && it.formula !== "";
+    el.innerHTML = `<span class="k">${n <= 9 ? n : ""}</span>` +
+      `<span class="ref">${refHtml(it.address, base)}${input ? '<span class="badge">input</span>' : ""}</span>` +
+      `<span class="v${isNeg(it.text) ? " neg" : ""}">${esc(it.text === "" ? "—" : it.text)}</span>` +
+      (isFormula(it.formula) ? `<span class="f">${esc(it.formula)}</span>` : "");
+    const idx = V.rows.length;
+    el.onclick = () => { select(idx); go(it.address); };
+    V.rows.push({ el, addr: it.address });
+    box.appendChild(el);
+  };
+  d.items.forEach((it) => {
+    if (it.count > 1) {
+      const g = document.createElement("div");
+      g.className = "group";
+      g.innerHTML = `${refHtml(it.address, base)} · ${it.count.toLocaleString("pt-BR")} células` +
+        (it.children === null ? " (grande demais para listar — clique para ver)" : "");
+      g.title = "Selecionar este intervalo no Excel";
+      g.onclick = () => post({ type: "show", addr: it.address });
+      box.appendChild(g);
+      (it.children || []).forEach((c) => addRow(c, true));
+    } else addRow(it, false);
+  });
+  if (d.more) box.insertAdjacentHTML("beforeend", `<div class="empty">+ ${d.more} não exibidos</div>`);
+  select(0);
+}
+
+function select(i) {
+  if (!V.rows.length) return;
+  V.sel = Math.max(0, Math.min(i, V.rows.length - 1));
+  V.rows.forEach((r, k) => r.el.classList.toggle("sel", k === V.sel));
+  V.rows[V.sel].el.scrollIntoView({ block: "nearest" });
+}
+
+/* ---------- ações ---------- */
+function go(addr) { document.body.classList.add("loading"); post({ type: "go", addr }); }
+function goTrail(i) { document.body.classList.add("loading"); post({ type: "trail", index: i }); }
+function setTab(t) { V.tab = t; renderList(); post({ type: "tab", tab: t }); }
+
+$("tPrec").onclick = () => setTab("prec");
+$("tDep").onclick = () => setTab("dep");
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") { select(V.sel + 1); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { select(V.sel - 1); e.preventDefault(); }
+  else if (e.key === "Enter") { if (V.rows[V.sel]) go(V.rows[V.sel].addr); e.preventDefault(); }
+  else if (e.key === "Backspace") { const tr = V.state ? V.state.trail : []; if (tr.length > 1) goTrail(tr.length - 2); e.preventDefault(); }
+  else if (e.key === "Tab") { setTab(V.tab === "prec" ? "dep" : "prec"); e.preventDefault(); }
+  else if (e.key === "Escape") { post({ type: "close" }); e.preventDefault(); }
+  else if (/^[1-9]$/.test(e.key)) { const r = V.rows[+e.key - 1]; if (r) { select(+e.key - 1); go(r.addr); } }
+});
+
+/* ---------- mensagens do Excel ---------- */
+function onMessage(arg) {
+  let m;
+  try { m = JSON.parse(arg.message); } catch (e) { return; }
+  if (m.type === "loading") {
+    document.body.classList.add("loading");
+    renderTrail(m.trail); renderHead(m.cell);
+  } else if (m.type === "state") {
+    document.body.classList.remove("loading");
+    if (!V.state && m.tab) V.tab = m.tab;
+    V.state = m;
+    renderTrail(m.trail); renderHead(m.cell); renderList();
+  } else if (m.type === "error") {
+    document.body.classList.remove("loading");
+    $("list").insertAdjacentHTML("afterbegin", `<div class="err">${esc(m.message)}</div>`);
+  }
+}
+
+Office.onReady(() => {
+  Office.context.ui.addHandlerAsync(Office.EventType.DialogParentMessageReceived, onMessage, () => post({ type: "ready" }));
+});
+</script>
+</body>
+</html>
