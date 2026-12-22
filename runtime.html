@@ -109,6 +109,54 @@ async function getRefs(addr, kind) {
   }
 }
 
+/* ---------- rótulos: texto da linha (à esquerda) e do cabeçalho (acima) ---------- */
+const LEFT_SCAN = 30, UP_SCAN = 60, MAX_LABELS = 150;
+const isText = (v) => typeof v === "string" && v.trim() !== "" && !/^[-+]?[\d.,%\s]+$/.test(v.trim());
+const isDateFmt = (f) => typeof f === "string" && /[dmyDMY]/.test(f.replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, ""));
+
+async function addLabels(objs) {
+  const uniq = [...new Set(objs.map((o) => o.address))].slice(0, MAX_LABELS);
+  if (!uniq.length) return;
+  const map = {};
+  await Excel.run(async (ctx) => {
+    const jobs = uniq.map((a) => {
+      const { sheet, ref } = splitAddress(a);
+      const ws = sheetOf(ctx, sheet);
+      const cell = ws.getRange(ref.split(":")[0]);
+      cell.load("rowIndex,columnIndex");
+      return { a, ws, cell };
+    });
+    await ctx.sync();
+    jobs.forEach((j) => {
+      const r = j.cell.rowIndex, c = j.cell.columnIndex;
+      if (c > 0) { const c0 = Math.max(0, c - LEFT_SCAN); j.left = j.ws.getRangeByIndexes(r, c0, 1, c - c0); j.left.load("values"); }
+      if (r > 0) { const r0 = Math.max(0, r - UP_SCAN); j.up = j.ws.getRangeByIndexes(r0, c, r - r0, 1); j.up.load("values,text,numberFormat"); }
+    });
+    await ctx.sync();
+    jobs.forEach((j) => {
+      let row = "", col = "";
+      if (j.left) { const v = j.left.values[0]; for (let k = v.length - 1; k >= 0; k--) if (isText(v[k])) { row = String(v[k]).trim(); break; } }
+      if (j.up) {
+        for (let k = j.up.values.length - 1; k >= 0; k--) {
+          const v = j.up.values[k][0];
+          if (isText(v) || (typeof v === "number" && isDateFmt(j.up.numberFormat[k][0]))) { col = String(j.up.text[k][0]).trim(); break; }
+        }
+      }
+      map[j.a] = { row, col };
+    });
+  });
+  objs.forEach((o) => { const m = map[o.address]; if (m) { o.label = m.row; o.colLabel = m.col; } });
+}
+
+function labelTargets(cell, prec, dep) {
+  const out = [cell];
+  [prec, dep].forEach((d) => (d.items || []).forEach((i) => {
+    if (i.count === 1) out.push(i);
+    (i.children || []).forEach((c) => out.push(c));
+  }));
+  return out;
+}
+
 /* ---------- rastreio + envio para o popup ---------- */
 async function trace(addr, { reset = false } = {}) {
   const cell = await readCell(addr);
@@ -118,6 +166,7 @@ async function trace(addr, { reset = false } = {}) {
   send({ type: "loading", cell, trail: S.trail });
   const prec = isFormula(cell.formula) ? await getRefs(cell.address, "prec") : { items: [] };
   const dep = await getRefs(cell.address, "dep");
+  try { await addLabels(labelTargets(cell, prec, dep)); } catch (e) { console.warn("rótulos", e); }
   S.data = { prec, dep };
   send({ type: "state", cell, prec, dep, trail: S.trail, tab: S.tab, sup: S.sup });
 }

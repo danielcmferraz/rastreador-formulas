@@ -61,6 +61,24 @@
   .child { padding-left: 26px; }
   .empty { padding: 18px 14px; color: var(--muted); }
   .err { padding: 10px 14px; color: var(--neg); font-size: 12px; }
+  .title .lbl { font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub { margin-top: 1px; font-size: 11.5px; color: var(--muted); }
+  .fr { border-radius: 4px; padding: 0 3px; cursor: pointer; }
+  .fr:hover { outline: 1px solid currentColor; }
+  .c0 { background: #e6f1fb; color: #0c447c; } .c1 { background: #faeeda; color: #633806; }
+  .c2 { background: #e1f5ee; color: #085041; } .c3 { background: #eeedfe; color: #3c3489; }
+  .c4 { background: #fbeaf0; color: #72243e; } .c5 { background: #faece7; color: #712b13; }
+  @media (prefers-color-scheme: dark) {
+    .c0 { background: #0c447c; color: #b5d4f4; } .c1 { background: #633806; color: #fac775; }
+    .c2 { background: #085041; color: #9fe1cb; } .c3 { background: #3c3489; color: #cecbf6; }
+    .c4 { background: #72243e; color: #f4c0d1; } .c5 { background: #712b13; color: #f5c4b3; }
+  }
+  .dot.c0 { background: #378add; } .dot.c1 { background: #ba7517; } .dot.c2 { background: #1d9e75; }
+  .dot.c3 { background: #7f77dd; } .dot.c4 { background: #d4537e; } .dot.c5 { background: #d85a30; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .row .main { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .main b { font-weight: 600; }
+  .row .addr2 { color: var(--muted); font-size: 11px; margin-left: 6px; font-weight: 400; }
   .foot { padding: 7px 14px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); }
   .loading .head, .loading #list { opacity: .55; transition: opacity .15s; }
 </style>
@@ -81,7 +99,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isFormula = (f) => typeof f === "string" && f.startsWith("=");
 
-const V = { state: null, tab: "prec", rows: [], sel: 0 };
+const V = { state: null, tab: "prec", rows: [], sel: 0, colors: new Map() };
 
 function splitAddress(addr) {
   const i = addr.lastIndexOf("!");
@@ -125,12 +143,48 @@ function renderTrail(trail) {
   t.scrollLeft = t.scrollWidth;
 }
 
+/* ---------- referências dentro da fórmula ---------- */
+const REF_RE = /((?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)/g;
+function keyOf(sheet, ref) { return sheet.toLowerCase() + "!" + ref.replace(/\$/g, "").toUpperCase(); }
+function keyOfAddr(addr, baseSheet) { const p = splitAddress(addr); return keyOf(p.sheet || baseSheet, p.ref); }
+
+/* Devolve {html, colors: Map(chave -> índice de cor)} com as referências coloridas e clicáveis */
+function tokenizeFormula(f, baseSheet) {
+  const colors = new Map();
+  let html = "", last = 0, m;
+  const strings = [];
+  f.replace(/"[^"]*"/g, (s, i) => { strings.push([i, i + s.length]); return s; });
+  const inString = (i) => strings.some(([a, b]) => i >= a && i < b);
+  REF_RE.lastIndex = 0;
+  while ((m = REF_RE.exec(f))) {
+    const i = m.index, end = i + m[0].length;
+    const prev = f[i - 1] || "", next = f[end] || "";
+    if (inString(i) || /[A-Za-z0-9_.\]]/.test(prev) || /[A-Za-z0-9_(]/.test(next)) continue;
+    let sheet = baseSheet;
+    if (m[1]) { sheet = m[1].slice(0, -1); if (sheet.startsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'"); }
+    const ref = m[2].replace(/\$/g, "").toUpperCase();
+    const key = keyOf(sheet, ref);
+    if (!colors.has(key)) colors.set(key, colors.size % 6);
+    const q = /[^A-Za-z0-9_.]/.test(sheet) ? "'" + sheet.replace(/'/g, "''") + "'" : sheet;
+    html += esc(f.slice(last, i)) + `<span class="fr c${colors.get(key)}" data-addr="${esc(q + "!" + ref)}">${esc(m[0])}</span>`;
+    last = end;
+  }
+  html += esc(f.slice(last));
+  return { html, colors };
+}
+
 function renderHead(cell) {
   const { sheet, ref } = splitAddress(cell.address);
-  let h = `<div class="title"><span class="addr"><span class="sheet">${esc(sheet)}!</span>${esc(ref)}</span>` +
-          `<span class="val${isNeg(cell.text) ? " neg" : ""}">${esc(cell.text === "" ? "—" : cell.text)}</span></div>`;
+  const name = cell.label ? esc(cell.label) : `<span class="sheet">${esc(sheet)}!</span>${esc(ref)}`;
+  const sub = cell.label ? `${esc(sheet)}!${esc(ref)}${cell.colLabel ? " · " + esc(cell.colLabel) : ""}` : (cell.colLabel ? esc(cell.colLabel) : "");
+  let h = `<div class="title"><span class="lbl">${name}</span>` +
+          `<span class="val${isNeg(cell.text) ? " neg" : ""}">${esc(cell.text === "" ? "—" : cell.text)}</span></div>` +
+          (sub ? `<div class="sub">${sub}</div>` : "");
+  V.colors = new Map();
   if (isFormula(cell.formula)) {
-    h += `<div class="formula">${esc(cell.formula)}</div>`;
+    const t = tokenizeFormula(cell.formula, sheet);
+    V.colors = t.colors;
+    h += `<div class="formula">${t.html}</div>`;
     const nums = hardcodedNumbers(cell.formula);
     if (nums.length) h += `<div class="warn">⚠ Número digitado dentro da fórmula: ${nums.map(esc).join(", ")}</div>`;
     const ext = externalRefs(cell.formula);
@@ -141,6 +195,10 @@ function renderHead(cell) {
     h += `<div class="tag input">input · sem fórmula</div>`;
   }
   $("head").innerHTML = h;
+  $("head").querySelectorAll(".fr").forEach((s) => s.onclick = () => {
+    const a = s.dataset.addr;
+    if (a.includes(":")) post({ type: "show", addr: a }); else go(a);
+  });
 }
 
 function renderList() {
@@ -165,13 +223,18 @@ function renderList() {
   }
   const base = splitAddress(st.cell.address).sheet;
   let n = 0;
-  const addRow = (it, child) => {
+  const addRow = (it, child, parentColor) => {
     n++;
     const el = document.createElement("div");
     el.className = "row" + (child ? " child" : "");
     const input = !isFormula(it.formula) && it.formula !== "";
+    const ci = colorFor(it.address, base, parentColor);
+    const dot = ci == null ? "" : `<span class="dot c${ci}"></span>`;
+    const main = it.label
+      ? `<b>${esc(it.label)}</b><span class="addr2">${refHtml(it.address, base)}${it.colLabel ? " · " + esc(it.colLabel) : ""}</span>`
+      : `<span class="ref">${refHtml(it.address, base)}</span>${it.colLabel ? `<span class="addr2">${esc(it.colLabel)}</span>` : ""}`;
     el.innerHTML = `<span class="k">${n <= 9 ? n : ""}</span>` +
-      `<span class="ref">${refHtml(it.address, base)}${input ? '<span class="badge">input</span>' : ""}</span>` +
+      `<span class="main">${dot}${main}${input ? '<span class="badge">input</span>' : ""}</span>` +
       `<span class="v${isNeg(it.text) ? " neg" : ""}">${esc(it.text === "" ? "—" : it.text)}</span>` +
       (isFormula(it.formula) ? `<span class="f">${esc(it.formula)}</span>` : "");
     const idx = V.rows.length;
@@ -183,16 +246,24 @@ function renderList() {
     if (it.count > 1) {
       const g = document.createElement("div");
       g.className = "group";
-      g.innerHTML = `${refHtml(it.address, base)} · ${it.count.toLocaleString("pt-BR")} células` +
+      const gci = colorFor(it.address, base, null);
+      g.innerHTML = (gci == null ? "" : `<span class="dot c${gci}"></span>`) + `${refHtml(it.address, base)} · ${it.count.toLocaleString("pt-BR")} células` +
         (it.children === null ? " (grande demais para listar — clique para ver)" : "");
       g.title = "Selecionar este intervalo no Excel";
       g.onclick = () => post({ type: "show", addr: it.address });
       box.appendChild(g);
-      (it.children || []).forEach((c) => addRow(c, true));
-    } else addRow(it, false);
+      (it.children || []).forEach((c) => addRow(c, true, gci));
+    } else addRow(it, false, null);
   });
   if (d.more) box.insertAdjacentHTML("beforeend", `<div class="empty">+ ${d.more} não exibidos</div>`);
   select(0);
+}
+
+function colorFor(addr, base, fallback) {
+  if (!V.colors || !V.colors.size) return fallback;
+  const k = keyOfAddr(addr, base);
+  if (V.colors.has(k)) return V.colors.get(k);
+  return fallback;
 }
 
 function select(i) {
