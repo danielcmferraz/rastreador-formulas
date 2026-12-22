@@ -23,6 +23,7 @@ const S = {
   tab: "prec",
   sup: { prec: false, dep: false },
   ignoreUntil: 0,
+  labels: {},               // endereço -> rótulo, para mostrar a trilha com nomes
   queue: Promise.resolve()
 };
 
@@ -161,14 +162,20 @@ function labelTargets(cell, prec, dep) {
 async function trace(addr, { reset = false } = {}) {
   const cell = await readCell(addr);
   if (reset || !S.trail.length) S.trail = [cell.address];
-  else if (S.trail[S.trail.length - 1] !== cell.address) S.trail.push(cell.address);
+  else {
+    const idx = S.trail.indexOf(cell.address);
+    if (idx >= 0) S.trail = S.trail.slice(0, idx + 1);   // já estava no caminho: volta até ela
+    else S.trail.push(cell.address);
+    if (S.trail.length > 60) S.trail = [S.trail[0], ...S.trail.slice(-59)];
+  }
   S.cur = cell;
-  send({ type: "loading", cell, trail: S.trail });
+  send({ type: "loading", cell, trail: S.trail, trailLabels: S.trail.map((a) => S.labels[a] || "") });
   const prec = isFormula(cell.formula) ? await getRefs(cell.address, "prec") : { items: [] };
   const dep = await getRefs(cell.address, "dep");
   try { await addLabels(labelTargets(cell, prec, dep)); } catch (e) { console.warn("rótulos", e); }
+  labelTargets(cell, prec, dep).forEach((o) => { if (o.label) S.labels[o.address] = o.label; });
   S.data = { prec, dep };
-  send({ type: "state", cell, prec, dep, trail: S.trail, tab: S.tab, sup: S.sup });
+  send({ type: "state", cell, prec, dep, trail: S.trail, trailLabels: S.trail.map((a) => S.labels[a] || ""), tab: S.tab, sup: S.sup });
 }
 
 function send(msg) {
@@ -195,7 +202,7 @@ async function selectWithRefs(addr) {
       else ws.getRange(ref).select();
       await ctx.sync();
     });
-  } finally { S.ignoreUntil = Date.now() + 500; }
+  } finally { S.ignoreUntil = Date.now() + 1500; }
 }
 
 async function selectOnly(addr) {
@@ -227,6 +234,16 @@ function onPopupMessage(arg) {
         const target = S.trail[m.index];
         if (!target) return;
         S.trail = S.trail.slice(0, m.index + 1);
+        S.ignoreUntil = Date.now() + 5000;
+        await trace(target);
+        await selectWithRefs(S.cur.address);
+      });
+      break;
+    case "origin":    // voltar à célula onde o rastreio começou
+      enqueue(async () => {
+        if (!S.trail.length) return;
+        const target = S.trail[0];
+        S.trail = [target];
         S.ignoreUntil = Date.now() + 5000;
         await trace(target);
         await selectWithRefs(S.cur.address);
@@ -273,9 +290,18 @@ async function togglePopup(event) {
 let selTimer = null;
 function onUserMoved() {
   if (!S.dialog) return;
-  if (Date.now() < S.ignoreUntil) return;
   clearTimeout(selTimer);
-  selTimer = setTimeout(() => enqueue(() => trace(null, { reset: true })), 150);
+  selTimer = setTimeout(() => enqueue(async () => {
+    const c = await readCell(null);
+    if (S.cur && c.address === S.cur.address) return;          // é a célula que já está no popup
+    if (Date.now() < S.ignoreUntil && isHighlighted(c.address)) return;  // efeito do próprio destaque
+    await trace(c.address);                                      // entra na trilha (sem apagar o caminho)
+  }), 200);
+}
+function isHighlighted(addr) {
+  const d = S.data[S.tab];
+  return (d.items || []).some((i) => i.address === addr || (i.children || []).some((c) => c.address === addr) ||
+    (i.count > 1 && splitAddress(i.address).sheet === splitAddress(addr).sheet));
 }
 
 Office.onReady(async () => {

@@ -28,6 +28,11 @@
   .trail .now { color: var(--fg); font-weight: 600; }
   .trail .sep { opacity: .6; }
   .trail .esc { margin-left: auto; padding-left: 10px; font-size: 11px; }
+  .origin { display: flex; align-items: center; gap: 6px; padding: 6px 14px; font-size: 12px; color: var(--muted);
+            border-bottom: 1px solid var(--line); cursor: pointer; }
+  .origin:hover { background: var(--hover); }
+  .origin b { color: var(--accent); font-weight: 600; }
+  .origin .k2 { margin-left: auto; font-size: 11px; }
   .head { padding: 12px 14px 10px; }
   .title { display: flex; align-items: baseline; gap: 8px; }
   .title .addr { font-size: 16px; font-weight: 600; }
@@ -85,13 +90,14 @@
 </head>
 <body>
   <div class="trail" id="trail"><span>Carregando…</span></div>
+  <div class="origin" id="origin" hidden></div>
   <div class="head" id="head"></div>
   <div class="seg">
     <button id="tPrec" class="on">Precedentes<span class="n" id="nPrec"></span></button>
     <button id="tDep">Dependentes<span class="n" id="nDep"></span></button>
   </div>
   <div id="list"></div>
-  <div class="foot">↑↓ Enter seguir · ⌫ voltar · Tab alterna · 1–9 · Esc</div>
+  <div class="foot">↑↓ Enter seguir · ⌫ voltar · Home origem · Tab alterna · Esc</div>
 
 <script>
 "use strict";
@@ -131,16 +137,31 @@ function externalRefs(f) {
 function post(msg) { try { Office.context.ui.messageParent(JSON.stringify(msg)); } catch (e) { console.error(e); } }
 
 /* ---------- desenho ---------- */
-function renderTrail(trail) {
+function short(s, n) { return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+function trailName(trail, labels, i) {
+  if (labels && labels[i]) return esc(short(labels[i], 22));
+  const base = i > 0 ? splitAddress(trail[i - 1]).sheet : "";
+  return i === 0 ? esc(trail[i]) : refHtml(trail[i], base);
+}
+function renderTrail(trail, labels) {
   const t = $("trail");
-  const parts = trail.map((a, i) => {
-    const base = i > 0 ? splitAddress(trail[i - 1]).sheet : "";
-    const label = i === 0 ? esc(a) : refHtml(a, base);
-    return i === trail.length - 1 ? `<span class="now">${label}</span>` : `<a data-i="${i}">${label}</a>`;
+  let idx = trail.map((_, i) => i);
+  if (idx.length > 5) idx = [0, -1, ...idx.slice(-3)];
+  const parts = idx.map((i) => {
+    if (i === -1) return `<span>…</span>`;
+    const label = trailName(trail, labels, i);
+    const tip = esc(trail[i]);
+    return i === trail.length - 1 ? `<span class="now" title="${tip}">${label}</span>` : `<a data-i="${i}" title="${tip}">${label}</a>`;
   });
   t.innerHTML = parts.join('<span class="sep">›</span>') + '<span class="esc">Esc fecha</span>';
   t.querySelectorAll("a").forEach((a) => a.onclick = () => goTrail(+a.dataset.i));
   t.scrollLeft = t.scrollWidth;
+  const o = $("origin");
+  if (trail.length > 1) {
+    o.hidden = false;
+    o.innerHTML = `⤒ Origem: <b>${trailName(trail, labels, 0)}</b> <span>${esc(trail[0])}</span><span class="k2">Home</span>`;
+    o.onclick = goOrigin;
+  } else o.hidden = true;
 }
 
 /* ---------- referências dentro da fórmula ---------- */
@@ -276,6 +297,7 @@ function select(i) {
 /* ---------- ações ---------- */
 function go(addr) { document.body.classList.add("loading"); post({ type: "go", addr }); }
 function goTrail(i) { document.body.classList.add("loading"); post({ type: "trail", index: i }); }
+function goOrigin() { const tr = V.state ? V.state.trail : []; if (tr.length > 1) { document.body.classList.add("loading"); post({ type: "origin" }); } }
 function setTab(t) { V.tab = t; renderList(); post({ type: "tab", tab: t }); }
 
 $("tPrec").onclick = () => setTab("prec");
@@ -287,6 +309,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "Enter") { if (V.rows[V.sel]) go(V.rows[V.sel].addr); e.preventDefault(); }
   else if (e.key === "Backspace") { const tr = V.state ? V.state.trail : []; if (tr.length > 1) goTrail(tr.length - 2); e.preventDefault(); }
   else if (e.key === "Tab") { setTab(V.tab === "prec" ? "dep" : "prec"); e.preventDefault(); }
+  else if (e.key === "Home") { goOrigin(); e.preventDefault(); }
   else if (e.key === "Escape") { post({ type: "close" }); e.preventDefault(); }
   else if (/^[1-9]$/.test(e.key)) { const r = V.rows[+e.key - 1]; if (r) { select(+e.key - 1); go(r.addr); } }
 });
@@ -297,12 +320,12 @@ function onMessage(arg) {
   try { m = JSON.parse(arg.message); } catch (e) { return; }
   if (m.type === "loading") {
     document.body.classList.add("loading");
-    renderTrail(m.trail); renderHead(m.cell);
+    renderTrail(m.trail, m.trailLabels); renderHead(m.cell);
   } else if (m.type === "state") {
     document.body.classList.remove("loading");
     if (!V.state && m.tab) V.tab = m.tab;
     V.state = m;
-    renderTrail(m.trail); renderHead(m.cell); renderList();
+    renderTrail(m.trail, m.trailLabels); renderHead(m.cell); renderList();
   } else if (m.type === "error") {
     document.body.classList.remove("loading");
     $("list").insertAdjacentHTML("afterbegin", `<div class="err">${esc(m.message)}</div>`);
