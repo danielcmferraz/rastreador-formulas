@@ -6,266 +6,201 @@
 <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
 </head>
 <body>
-<!-- Esta página roda escondida dentro do Excel. Ela conversa com a planilha
-     e repassa tudo para o popup (popup.html). -->
+<!-- Roda escondida dentro do Excel: lê a planilha e conversa com o popup (popup.html). -->
 <script>
 "use strict";
 
 const POPUP_URL = new URL("popup.html", location.href).href;
-const MAX_EXPAND = 60;      // intervalos com até N células preenchidas aparecem abertos
-const MAX_ITEMS = 200;
+const MAX_SUM_CELLS = 20000;
 
 const S = {
   dialog: null,
-  trail: [],                // caminho percorrido (endereços); o último é a célula atual
-  cur: null,                // {address, formula, text}
-  data: { prec: { items: [] }, dep: { items: [] } },
-  tab: "prec",
-  sup: { prec: false, dep: false },
-  ignoreUntil: 0,
-  labels: {},               // endereço -> rótulo, para mostrar a trilha com nomes
+  panes: [],         // [0] = fórmula original (fixa); [1] = componente aberto embaixo
+  active: 0,         // parte que as setas controlam
+  history: [],       // conteúdos anteriores da parte de baixo (para voltar com Backspace)
   queue: Promise.resolve()
 };
 
 /* ---------- utilidades ---------- */
 function splitAddress(addr) {
   const i = addr.lastIndexOf("!");
-  if (i < 0) return { prefix: "", sheet: "", ref: addr };
-  const prefix = addr.slice(0, i);
-  let sheet = prefix;
+  if (i < 0) return { sheet: "", ref: addr };
+  let sheet = addr.slice(0, i);
   if (sheet.startsWith("'") && sheet.endsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'");
-  return { prefix, sheet, ref: addr.slice(i + 1) };
+  return { sheet, ref: addr.slice(i + 1) };
 }
-function sheetOf(ctx, sheet) {
-  return sheet ? ctx.workbook.worksheets.getItem(sheet) : ctx.workbook.worksheets.getActiveWorksheet();
-}
-function rangeFrom(ctx, addr) {
-  const { sheet, ref } = splitAddress(addr);
-  return sheetOf(ctx, sheet).getRange(ref);
-}
-function colLetter(n) {
-  let s = ""; n += 1;
-  while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
-  return s;
-}
+function quoteSheet(s) { return /[^A-Za-z0-9_.]/.test(s) ? "'" + s.replace(/'/g, "''") + "'" : s; }
+function sheetOf(ctx, sheet) { return sheet ? ctx.workbook.worksheets.getItem(sheet) : ctx.workbook.worksheets.getActiveWorksheet(); }
+function rangeFrom(ctx, addr) { const { sheet, ref } = splitAddress(addr); return sheetOf(ctx, sheet).getRange(ref); }
 const isFormula = (f) => typeof f === "string" && f.startsWith("=");
-const isNotFound = (e) => e && (e.code === "ItemNotFound" || (e.debugInfo && e.debugInfo.code === "ItemNotFound"));
-function enqueue(fn) {
-  S.queue = S.queue.then(fn).catch((e) => { console.error(e); sendError(e); });
-  return S.queue;
+function enqueue(fn) { S.queue = S.queue.then(fn).catch((e) => { console.error(e); send({ type: "error", message: e.message || String(e) }); }); return S.queue; }
+function send(msg) { if (S.dialog) try { S.dialog.messageChild(JSON.stringify(msg)); } catch (e) { console.error(e); } }
+
+/* ---------- componentes da fórmula (referências, na ordem em que aparecem) ---------- */
+const REF_RE = /((?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)/g;
+function parseRefs(formula, baseSheet) {
+  const out = [], seen = new Set();
+  const strings = [];
+  formula.replace(/"[^"]*"/g, (s, i) => { strings.push([i, i + s.length]); return s; });
+  let m;
+  REF_RE.lastIndex = 0;
+  while ((m = REF_RE.exec(formula))) {
+    const i = m.index, end = i + m[0].length;
+    const prev = formula[i - 1] || "", next = formula[end] || "";
+    if (strings.some(([a, b]) => i >= a && i < b)) continue;
+    if (/[A-Za-z0-9_.\]]/.test(prev) || /[A-Za-z0-9_(]/.test(next)) continue;
+    let sheet = baseSheet;
+    if (m[1]) { sheet = m[1].slice(0, -1); if (sheet.startsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'"); }
+    const ref = m[2].replace(/\$/g, "").toUpperCase();
+    const key = sheet.toLowerCase() + "!" + ref;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ address: quoteSheet(sheet) + "!" + ref, text: m[0], start: i, end });
+  }
+  return out;
 }
 
-/* ---------- leitura do Excel ---------- */
-async function readCell(addr) {
+/* ---------- rótulos: texto à esquerda na linha e cabeçalho acima na coluna ---------- */
+const isText = (v) => typeof v === "string" && v.trim() !== "" && !/^[-+]?[\d.,%\s]+$/.test(v.trim());
+const isDateFmt = (f) => typeof f === "string" && /[dmyDMY]/.test(f.replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, ""));
+async function addLabels(ctx, objs) {
+  const jobs = objs.map((o) => {
+    const { sheet, ref } = splitAddress(o.address);
+    const ws = sheetOf(ctx, sheet);
+    const cell = ws.getRange(ref.split(":")[0]);
+    cell.load("rowIndex,columnIndex");
+    return { o, ws, cell };
+  });
+  await ctx.sync();
+  jobs.forEach((j) => {
+    const r = j.cell.rowIndex, c = j.cell.columnIndex;
+    if (c > 0) { const c0 = Math.max(0, c - 30); j.left = j.ws.getRangeByIndexes(r, c0, 1, c - c0); j.left.load("values"); }
+    if (r > 0) { const r0 = Math.max(0, r - 60); j.up = j.ws.getRangeByIndexes(r0, c, r - r0, 1); j.up.load("values,text,numberFormat"); }
+  });
+  await ctx.sync();
+  jobs.forEach((j) => {
+    if (j.left) { const v = j.left.values[0]; for (let k = v.length - 1; k >= 0; k--) if (isText(v[k])) { j.o.label = String(v[k]).trim(); break; } }
+    if (j.up) {
+      for (let k = j.up.values.length - 1; k >= 0; k--) {
+        const v = j.up.values[k][0];
+        if (isText(v) || (typeof v === "number" && isDateFmt(j.up.numberFormat[k][0]))) { j.o.colLabel = String(j.up.text[k][0]).trim(); break; }
+      }
+    }
+  });
+}
+
+/* ---------- rastrear uma célula ---------- */
+async function buildPane(addr) {
   return Excel.run(async (ctx) => {
     const r = addr ? rangeFrom(ctx, addr) : ctx.workbook.getActiveCell();
     r.load("address,formulas,text");
     await ctx.sync();
     const a = r.address.includes(":") ? r.address.split(":")[0] : r.address;
-    return { address: a, formula: String(r.formulas[0][0]), text: r.text[0][0] };
-  });
-}
+    const cell = { address: a, formula: String(r.formulas[0][0]), text: r.text[0][0] };
+    const base = splitAddress(a).sheet;
 
-async function expandRange(ctx, addr) {
-  const { prefix, sheet } = splitAddress(addr);
-  const ws = sheetOf(ctx, sheet);
-  const used = ws.getUsedRangeOrNullObject(true);
-  await ctx.sync();
-  if (used.isNullObject) return [];
-  const clip = rangeFrom(ctx, addr).getIntersectionOrNullObject(used);
-  clip.load("cellCount");
-  await ctx.sync();
-  if (clip.isNullObject || clip.cellCount > MAX_EXPAND * 4) return null;
-  clip.load("rowIndex,columnIndex,formulas,text");
-  await ctx.sync();
-  const out = [];
-  for (let i = 0; i < clip.formulas.length; i++) {
-    for (let j = 0; j < clip.formulas[i].length; j++) {
-      const f = clip.formulas[i][j];
-      if (f === "" || f === null) continue;
-      out.push({ address: (prefix ? prefix + "!" : "") + colLetter(clip.columnIndex + j) + (clip.rowIndex + i + 1),
-                 count: 1, formula: String(f), text: clip.text[i][j] });
+    let comps = isFormula(cell.formula) ? parseRefs(cell.formula, base) : [];
+    if (isFormula(cell.formula) && !comps.length) {
+      // fórmula só com nomes definidos etc.: usa os precedentes que o Excel informa
+      try {
+        const w = rangeFrom(ctx, a).getDirectPrecedents();
+        w.ranges.load("items/address");
+        await ctx.sync();
+        comps = w.ranges.items.map((x) => ({ address: x.address, text: x.address }));
+      } catch (e) { /* sem precedentes */ }
     }
-  }
-  return out.length > MAX_EXPAND ? null : out;
-}
 
-async function getRefs(addr, kind) {
-  if (!S.sup[kind]) return { items: [], unsupported: true };
-  try {
-    return await Excel.run(async (ctx) => {
-      const w = kind === "prec" ? rangeFrom(ctx, addr).getDirectPrecedents() : rangeFrom(ctx, addr).getDirectDependents();
-      w.ranges.load("items/address,items/cellCount");
-      await ctx.sync();
-      const items = w.ranges.items.slice(0, MAX_ITEMS).map((x) => ({ address: x.address, count: x.cellCount }));
-      const singles = items.filter((i) => i.count === 1).map((i) => { const r = rangeFrom(ctx, i.address); r.load("formulas,text"); return [i, r]; });
-      await ctx.sync();
-      singles.forEach(([i, r]) => { i.formula = String(r.formulas[0][0]); i.text = r.text[0][0]; });
-      for (const i of items) if (i.count > 1) i.children = await expandRange(ctx, i.address);
-      return { items, more: w.ranges.items.length - items.length };
+    // valores: célula única = texto formatado; intervalo = quantidade e soma
+    const loads = comps.map((c) => {
+      try { const rg = rangeFrom(ctx, c.address); rg.load("cellCount"); return rg; } catch (e) { return null; }
     });
-  } catch (e) {
-    if (isNotFound(e)) return { items: [] };
-    return { items: [], error: e.message || String(e) };
-  }
-}
-
-/* ---------- rótulos: texto da linha (à esquerda) e do cabeçalho (acima) ---------- */
-const LEFT_SCAN = 30, UP_SCAN = 60, MAX_LABELS = 150;
-const isText = (v) => typeof v === "string" && v.trim() !== "" && !/^[-+]?[\d.,%\s]+$/.test(v.trim());
-const isDateFmt = (f) => typeof f === "string" && /[dmyDMY]/.test(f.replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, ""));
-
-async function addLabels(objs) {
-  const uniq = [...new Set(objs.map((o) => o.address))].slice(0, MAX_LABELS);
-  if (!uniq.length) return;
-  const map = {};
-  await Excel.run(async (ctx) => {
-    const jobs = uniq.map((a) => {
-      const { sheet, ref } = splitAddress(a);
-      const ws = sheetOf(ctx, sheet);
-      const cell = ws.getRange(ref.split(":")[0]);
-      cell.load("rowIndex,columnIndex");
-      return { a, ws, cell };
+    try { await ctx.sync(); } catch (e) { console.warn(e); }
+    const detail = comps.map((c, i) => {
+      const rg = loads[i];
+      if (!rg) return null;
+      c.count = rg.cellCount;
+      if (c.count === 1) rg.load("text,formulas");
+      else if (c.count <= MAX_SUM_CELLS) rg.load("values");
+      return rg;
     });
-    await ctx.sync();
-    jobs.forEach((j) => {
-      const r = j.cell.rowIndex, c = j.cell.columnIndex;
-      if (c > 0) { const c0 = Math.max(0, c - LEFT_SCAN); j.left = j.ws.getRangeByIndexes(r, c0, 1, c - c0); j.left.load("values"); }
-      if (r > 0) { const r0 = Math.max(0, r - UP_SCAN); j.up = j.ws.getRangeByIndexes(r0, c, r - r0, 1); j.up.load("values,text,numberFormat"); }
-    });
-    await ctx.sync();
-    jobs.forEach((j) => {
-      let row = "", col = "";
-      if (j.left) { const v = j.left.values[0]; for (let k = v.length - 1; k >= 0; k--) if (isText(v[k])) { row = String(v[k]).trim(); break; } }
-      if (j.up) {
-        for (let k = j.up.values.length - 1; k >= 0; k--) {
-          const v = j.up.values[k][0];
-          if (isText(v) || (typeof v === "number" && isDateFmt(j.up.numberFormat[k][0]))) { col = String(j.up.text[k][0]).trim(); break; }
-        }
+    try { await ctx.sync(); } catch (e) { console.warn(e); }
+    comps.forEach((c, i) => {
+      const rg = detail[i];
+      if (!rg) return;
+      if (c.count === 1) { c.value = rg.text[0][0]; c.formula = String(rg.formulas[0][0]); }
+      else if (c.count <= MAX_SUM_CELLS) {
+        let sum = 0, n = 0;
+        rg.values.forEach((row) => row.forEach((v) => { if (typeof v === "number") { sum += v; n++; } }));
+        c.sum = n ? sum : null;
       }
-      map[j.a] = { row, col };
     });
+
+    try { await addLabels(ctx, [cell, ...comps.filter((c) => c.count === 1)]); } catch (e) { console.warn("rótulos", e); }
+
+    return { cell, comps };
   });
-  objs.forEach((o) => { const m = map[o.address]; if (m) { o.label = m.row; o.colLabel = m.col; } });
 }
+function sendState() { send({ type: "state", panes: S.panes, active: S.active, canBack: S.panes.length > 1 }); }
 
-function labelTargets(cell, prec, dep) {
-  const out = [cell];
-  [prec, dep].forEach((d) => (d.items || []).forEach((i) => {
-    if (i.count === 1) out.push(i);
-    (i.children || []).forEach((c) => out.push(c));
-  }));
-  return out;
-}
-
-/* ---------- rastreio + envio para o popup ---------- */
-async function trace(addr, { reset = false } = {}) {
-  const cell = await readCell(addr);
-  if (reset || !S.trail.length) S.trail = [cell.address];
-  else {
-    const idx = S.trail.indexOf(cell.address);
-    if (idx >= 0) S.trail = S.trail.slice(0, idx + 1);   // já estava no caminho: volta até ela
-    else S.trail.push(cell.address);
-    if (S.trail.length > 60) S.trail = [S.trail[0], ...S.trail.slice(-59)];
-  }
-  S.cur = cell;
-  send({ type: "loading", cell, trail: S.trail, trailLabels: S.trail.map((a) => S.labels[a] || "") });
-  const prec = isFormula(cell.formula) ? await getRefs(cell.address, "prec") : { items: [] };
-  const dep = await getRefs(cell.address, "dep");
-  try { await addLabels(labelTargets(cell, prec, dep)); } catch (e) { console.warn("rótulos", e); }
-  labelTargets(cell, prec, dep).forEach((o) => { if (o.label) S.labels[o.address] = o.label; });
-  S.data = { prec, dep };
-  send({ type: "state", cell, prec, dep, trail: S.trail, trailLabels: S.trail.map((a) => S.labels[a] || ""), tab: S.tab, sup: S.sup });
-}
-
-function send(msg) {
-  if (!S.dialog) return;
-  try { S.dialog.messageChild(JSON.stringify(msg)); } catch (e) { console.error(e); }
-}
-function sendError(e) { send({ type: "error", message: (e && e.message) || String(e) }); }
-
-/* ---------- seleção no Excel (destaque sem alterar o arquivo) ---------- */
-async function selectWithRefs(addr) {
-  const { sheet, ref } = splitAddress(addr);
-  const d = S.data[S.tab];
-  const refs = [];
-  (d.items || []).forEach((i) => {
-    const p = splitAddress(i.address);
-    if (p.sheet === sheet && p.ref !== ref) refs.push(p.ref);
+/* ---------- destacar um componente na planilha ---------- */
+async function selectAddr(addr) {
+  await Excel.run(async (ctx) => {
+    const { sheet, ref } = splitAddress(addr);
+    const ws = sheetOf(ctx, sheet);
+    ws.activate();
+    ws.getRange(ref).select();
+    await ctx.sync();
   });
-  S.ignoreUntil = Date.now() + 5000;
-  try {
-    await Excel.run(async (ctx) => {
-      const ws = sheetOf(ctx, sheet);
-      ws.activate();
-      if (refs.length) ws.getRanges([ref, ...refs].join(",")).select();
-      else ws.getRange(ref).select();
-      await ctx.sync();
-    });
-  } finally { S.ignoreUntil = Date.now() + 1500; }
+}
+async function highlight(pane, i) {
+  const p = S.panes[pane];
+  const c = p && p.comps[i];
+  if (!c) return;
+  S.active = pane;
+  await selectAddr(c.address);
 }
 
-async function selectOnly(addr) {
-  const { sheet, ref } = splitAddress(addr);
-  S.ignoreUntil = Date.now() + 5000;
-  try {
-    await Excel.run(async (ctx) => {
-      const ws = sheetOf(ctx, sheet);
-      ws.activate();
-      ws.getRange(ref).select();
-      await ctx.sync();
-    });
-  } finally { S.ignoreUntil = Date.now() + 500; }
+/* ---------- abrir um componente na parte de baixo ---------- */
+async function openBelow(addr) {
+  if (S.panes[0] && addr === S.panes[0].cell.address) return;
+  if (S.panes[1] && addr === S.panes[1].cell.address) return;
+  const pane = await buildPane(addr);
+  if (S.panes[1]) S.history.push(S.panes[1]);
+  S.panes[1] = pane;
+  S.active = 1;
+  sendState();
+}
+async function drill(pane, i) {
+  const p = S.panes[pane];
+  const c = p && p.comps[i];
+  if (!c || c.count !== 1) return;
+  await selectAddr(c.address);
+  await openBelow(c.address);
+}
+async function back() {
+  if (S.history.length) S.panes[1] = S.history.pop();
+  else if (S.panes.length > 1) { S.panes.length = 1; S.active = 0; }
+  else return;
+  sendState();
 }
 
-/* ---------- mensagens vindas do popup ---------- */
+/* ---------- mensagens do popup ---------- */
 function onPopupMessage(arg) {
   let m;
   try { m = JSON.parse(arg.message); } catch (e) { return; }
-  switch (m.type) {
-    case "ready":
-      enqueue(() => trace(null, { reset: true }));
-      break;
-    case "go":        // seguir uma referência
-      enqueue(async () => { S.ignoreUntil = Date.now() + 5000; await trace(m.addr); await selectWithRefs(S.cur.address); });
-      break;
-    case "trail":     // voltar para um ponto do caminho
-      enqueue(async () => {
-        const target = S.trail[m.index];
-        if (!target) return;
-        S.trail = S.trail.slice(0, m.index + 1);
-        S.ignoreUntil = Date.now() + 5000;
-        await trace(target);
-        await selectWithRefs(S.cur.address);
-      });
-      break;
-    case "origin":    // voltar à célula onde o rastreio começou
-      enqueue(async () => {
-        if (!S.trail.length) return;
-        const target = S.trail[0];
-        S.trail = [target];
-        S.ignoreUntil = Date.now() + 5000;
-        await trace(target);
-        await selectWithRefs(S.cur.address);
-      });
-      break;
-    case "show":      // só mostrar um intervalo, sem rastrear
-      enqueue(() => selectOnly(m.addr));
-      break;
-    case "tab":
-      S.tab = m.tab === "dep" ? "dep" : "prec";
-      if (S.cur) enqueue(() => selectWithRefs(S.cur.address));
-      break;
-    case "close":
-      closePopup();
-      break;
-  }
+  if (m.type === "ready") enqueue(async () => { S.panes = [await buildPane(null)]; S.active = 0; S.history = []; sendState(); });
+  else if (m.type === "focus") enqueue(() => highlight(m.pane, m.index));
+  else if (m.type === "pane") S.active = m.pane;
+  else if (m.type === "drill") enqueue(() => drill(m.pane, m.index));
+  else if (m.type === "back") enqueue(back);
+  else if (m.type === "close") closePopup(true);
 }
 
-/* ---------- abrir/fechar o popup ---------- */
+/* ---------- abrir / rastrear de novo / fechar ---------- */
 function openPopup() {
   return new Promise((resolve) => {
-    Office.context.ui.displayDialogAsync(POPUP_URL, { height: 55, width: 28, displayInIframe: false }, (r) => {
+    S.history = []; S.panes = []; S.active = 0;
+    Office.context.ui.displayDialogAsync(POPUP_URL, { height: 70, width: 26, displayInIframe: false }, (r) => {
       if (r.status !== Office.AsyncResultStatus.Succeeded) { console.error(r.error); resolve(); return; }
       S.dialog = r.value;
       S.dialog.addEventHandler(Office.EventType.DialogMessageReceived, onPopupMessage);
@@ -274,49 +209,30 @@ function openPopup() {
     });
   });
 }
-function closePopup() {
+function closePopup(restore) {
+  const origin = S.panes[0] && S.panes[0].cell.address;
   if (S.dialog) { try { S.dialog.close(); } catch (e) {} }
   S.dialog = null;
+  if (restore && origin) enqueue(() => selectAddr(origin));   // volta a seleção para a célula onde você começou
 }
-async function togglePopup(event) {
+
+// Botão Rastrear / atalho ⌘⌥T:
+//  - popup fechado: abre rastreando a célula selecionada
+//  - popup aberto: rastreia a célula selecionada agora (ex.: o componente destacado)
+async function rastrear(event) {
   try {
-    if (S.dialog) closePopup();
-    else await openPopup();
+    if (!S.dialog) await openPopup();
+    else enqueue(async () => {
+      const cur = await Excel.run(async (ctx) => { const c = ctx.workbook.getActiveCell(); c.load("address"); await ctx.sync(); return c.address; });
+      await openBelow(cur);
+    });
   } catch (e) { console.error(e); }
   finally { if (event && typeof event.completed === "function") event.completed(); }
 }
 
-/* ---------- acompanhar o usuário no Excel ---------- */
-let selTimer = null;
-function onUserMoved() {
-  if (!S.dialog) return;
-  clearTimeout(selTimer);
-  selTimer = setTimeout(() => enqueue(async () => {
-    const c = await readCell(null);
-    if (S.cur && c.address === S.cur.address) return;          // é a célula que já está no popup
-    if (Date.now() < S.ignoreUntil && isHighlighted(c.address)) return;  // efeito do próprio destaque
-    await trace(c.address);                                      // entra na trilha (sem apagar o caminho)
-  }), 200);
-}
-function isHighlighted(addr) {
-  const d = S.data[S.tab];
-  return (d.items || []).some((i) => i.address === addr || (i.children || []).some((c) => c.address === addr) ||
-    (i.count > 1 && splitAddress(i.address).sheet === splitAddress(addr).sheet));
-}
-
 Office.onReady(async () => {
-  S.sup.prec = Office.context.requirements.isSetSupported("ExcelApi", "1.12");
-  S.sup.dep = Office.context.requirements.isSetSupported("ExcelApi", "1.13");
-  Office.actions.associate("AbrirPopup", togglePopup);
-  // Carrega o add-in junto com o Excel, para o atalho funcionar desde o início
+  Office.actions.associate("AbrirPopup", rastrear);
   try { await Office.addin.setStartupBehavior(Office.StartupBehavior.load); } catch (e) { console.warn(e); }
-  try {
-    await Excel.run(async (ctx) => {
-      ctx.workbook.onSelectionChanged.add(onUserMoved);
-      ctx.workbook.worksheets.onActivated.add(onUserMoved);
-      await ctx.sync();
-    });
-  } catch (e) { console.error(e); }
 });
 </script>
 </body>
