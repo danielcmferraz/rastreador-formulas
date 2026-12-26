@@ -60,6 +60,69 @@ function parseRefs(formula, baseSheet) {
   return out;
 }
 
+/* ---------- nomes definidos (ex.: =Receita*Aliquota_IR) ---------- */
+async function resolveNames(ctx, formula, baseSheet) {
+  const wbNames = ctx.workbook.names;
+  wbNames.load("items/name,items/type,items/value");
+  let wsNames = null;
+  try { wsNames = sheetOf(ctx, baseSheet).names; wsNames.load("items/name,items/type,items/value"); } catch (e) { wsNames = null; }
+  await ctx.sync();
+  const map = new Map();
+  wbNames.items.forEach((n) => map.set(n.name.toLowerCase(), n));
+  if (wsNames) wsNames.items.forEach((n) => map.set(n.name.toLowerCase(), n));   // nome da planilha tem prioridade
+  if (!map.size) return [];
+
+  // identificadores fora de textos, que não sejam funções nem referências
+  const strings = [];
+  formula.replace(/"[^"]*"/g, (s, i) => { strings.push([i, i + s.length]); return s; });
+  const re = /[A-Za-z_\\][A-Za-z0-9_.\\]*/g;
+  const found = [], seen = new Set();
+  let m;
+  while ((m = re.exec(formula))) {
+    const i = m.index, end = i + m[0].length;
+    const prev = formula[i - 1] || "", next = formula[end] || "";
+    if (strings.some(([x, y]) => i >= x && i < y)) continue;
+    if (/[A-Za-z0-9_.!'\]\[$]/.test(prev) || /[(!\[]/.test(next)) continue;
+    const n = map.get(m[0].toLowerCase());
+    if (!n || seen.has(n.name.toLowerCase())) continue;
+    seen.add(n.name.toLowerCase());
+    found.push({ n, text: m[0], start: i });
+  }
+  const out = found.map((f) => {
+    const c = { text: f.text, start: f.start, name: f.n.name, label: f.n.name, address: null };
+    if (f.n.type === "Range") { c._rg = f.n.getRangeOrNullObject(); c._rg.load("address"); }
+    else c.value = String(f.n.value).replace(/^=/, "");
+    return c;
+  });
+  await ctx.sync();
+  out.forEach((c) => {
+    if (c._rg && !c._rg.isNullObject) c.address = c._rg.address;
+    else if (c._rg) c.value = "(nome sem intervalo)";
+    delete c._rg;
+  });
+  return out;
+}
+
+/* ---------- precedentes que a leitura da fórmula não pegou (tabelas, INDIRETO, etc.) ---------- */
+function colNum(s) { let n = 0; for (const ch of s.toUpperCase()) n = n * 26 + ch.charCodeAt(0) - 64; return n; }
+function bounds(addr) {
+  const { sheet, ref } = splitAddress(addr);
+  const parts = ref.replace(/\$/g, "").split(":");
+  const p = (x) => { const m = /^([A-Z]+)?(\d+)?$/i.exec(x) || []; return { c: m[1] ? colNum(m[1]) : null, r: m[2] ? +m[2] : null }; };
+  const a = p(parts[0]), b = p(parts[1] || parts[0]);
+  return { sheet: sheet.toLowerCase(), r1: a.r ?? 1, r2: b.r ?? 1048576, c1: a.c ?? 1, c2: b.c ?? 16384 };
+}
+function overlaps(x, y) { return x.sheet === y.sheet && x.r1 <= y.r2 && y.r1 <= x.r2 && x.c1 <= y.c2 && y.c1 <= x.c2; }
+async function missingPrecedents(ctx, addr, comps) {
+  const w = rangeFrom(ctx, addr).getDirectPrecedents();
+  w.ranges.load("items/address");
+  try { await ctx.sync(); } catch (e) { return []; }
+  const known = comps.filter((c) => c.address).map((c) => bounds(c.address));
+  return w.ranges.items
+    .filter((x) => { const b = bounds(x.address); return !known.some((k) => overlaps(k, b)); })
+    .map((x) => ({ address: x.address, text: null, start: null, extra: true }));
+}
+
 /* ---------- rótulos: texto à esquerda na linha e cabeçalho acima na coluna ---------- */
 const isText = (v) => typeof v === "string" && v.trim() !== "" && !/^[-+]?[\d.,%\s]+$/.test(v.trim());
 const isDateFmt = (f) => typeof f === "string" && /[dmyDMY]/.test(f.replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, ""));
@@ -99,19 +162,17 @@ async function buildPane(addr) {
     const cell = { address: a, formula: String(r.formulas[0][0]), text: r.text[0][0] };
     const base = splitAddress(a).sheet;
 
-    let comps = isFormula(cell.formula) ? parseRefs(cell.formula, base) : [];
-    if (isFormula(cell.formula) && !comps.length) {
-      // fórmula só com nomes definidos etc.: usa os precedentes que o Excel informa
-      try {
-        const w = rangeFrom(ctx, a).getDirectPrecedents();
-        w.ranges.load("items/address");
-        await ctx.sync();
-        comps = w.ranges.items.map((x) => ({ address: x.address, text: x.address }));
-      } catch (e) { /* sem precedentes */ }
+    let comps = [];
+    if (isFormula(cell.formula)) {
+      comps = parseRefs(cell.formula, base);
+      try { comps = comps.concat(await resolveNames(ctx, cell.formula, base)); } catch (e) { console.warn("nomes", e); }
+      comps.sort((x, y) => (x.start ?? 1e9) - (y.start ?? 1e9));
+      try { comps = comps.concat(await missingPrecedents(ctx, a, comps)); } catch (e) { console.warn("precedentes", e); }
     }
 
     // valores: célula única = texto formatado; intervalo = quantidade e soma
     const loads = comps.map((c) => {
+      if (!c.address) return null;
       try { const rg = rangeFrom(ctx, c.address); rg.load("cellCount"); return rg; } catch (e) { return null; }
     });
     try { await ctx.sync(); } catch (e) { console.warn(e); }
@@ -135,7 +196,8 @@ async function buildPane(addr) {
       }
     });
 
-    try { await addLabels(ctx, [cell, ...comps.filter((c) => c.count === 1)]); } catch (e) { console.warn("rótulos", e); }
+    try { await addLabels(ctx, [cell, ...comps.filter((c) => c.count === 1 && !c.name)]); } catch (e) { console.warn("rótulos", e); }
+    comps.forEach((c) => { if (c.name) { c.colLabel = c.address ? "nome definido" : "nome definido (valor fixo)"; } });
 
     return { cell, comps };
   });
@@ -155,8 +217,8 @@ async function selectAddr(addr) {
 async function highlight(pane, i) {
   const p = S.panes[pane];
   const c = p && p.comps[i];
-  if (!c) return;
   S.active = pane;
+  if (!c || !c.address) return;
   await selectAddr(c.address);
 }
 
