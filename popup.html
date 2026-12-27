@@ -74,16 +74,21 @@
   .foot .back + .ver { margin-left: 0; }
   .foot .ver.bad { color: var(--neg); opacity: 1; white-space: normal; }
   .foot .back:hover { color: var(--fg); }
+  .note { position: absolute; left: 12px; right: 12px; bottom: 42px; padding: 8px 12px; border-radius: 8px;
+          background: var(--fg); color: var(--bg); font-size: 12px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .note.show { opacity: .92; }
+  body { position: relative; }
   .err { padding: 8px 16px; color: var(--neg); font-size: 12px; }
 </style>
 </head>
 <body>
   <div id="panes"><div class="empty">Carregando…</div></div>
+  <div class="note" id="note"></div>
   <div class="foot"><span>↓↑ navega · ⌘T abre · ↑ no topo volta/fecha</span><span class="back" id="back" hidden></span><span class="ver" id="ver"></span></div>
 
 <script>
 "use strict";
-const VERSION = "2.7";
+const VERSION = "2.8";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isFormula = (f) => typeof f === "string" && f.startsWith("=");
@@ -135,7 +140,8 @@ function paneHtml(p, k) {
     `<span class="val${isNeg(cell.text) ? " neg" : ""}">${esc(cell.text === "" ? "—" : cell.text)}</span>` +
     `<button class="home${sel < 0 ? " here" : ""}" title="Voltar a seleção para esta célula (Home)">↩ Célula</button></div>` +
     (sub ? `<div class="addr">${esc(sub)}</div>` : "") +
-    (isFormula(cell.formula) ? `<div class="formula${sel < 0 ? " none" : ""}">${formulaHtml(cell, comps, sel)}</div>`
+    (cell.isRange ? `<div class="addr" style="margin-top:6px">Intervalo · ${cell.total ? cell.total.toLocaleString("pt-BR") + " células, " : ""}${cell.filled} preenchidas${cell.filled >= 300 ? " (mostrando 300)" : ""}</div>` :
+     isFormula(cell.formula) ? `<div class="formula${sel < 0 ? " none" : ""}">${formulaHtml(cell, comps, sel)}</div>`
                              : `<div class="addr" style="margin-top:6px">${cell.formula === "" ? "Célula vazia" : "Sem fórmula (valor digitado)"}</div>`) +
     `</div><div class="list">`;
   if (!comps.length && isFormula(cell.formula)) h += `<div class="empty">Esta fórmula não usa outras células.</div>`;
@@ -158,10 +164,10 @@ function paneHtml(p, k) {
       val = c.sum == null ? "" : "Σ " + fmtNum(c.sum);
       s2 = [c.count ? `${c.count.toLocaleString("pt-BR")} células` : "", c.extra ? "referência indireta" : ""].filter(Boolean).join(" · ");
     }
-    const canOpen = c.address && c.count === 1 && isFormula(c.formula);
+    const canOpen = c.address && (c.count > 1 || (c.count === 1 && isFormula(c.formula)));
     h += `<div class="row${i === sel ? " on" : ""}" data-i="${i}"><span class="dot c${i % 6}"></span><span class="txt"><div class="l">${main}</div>` +
          (s2 ? `<div class="a">${esc(s2)}</div>` : "") + `</span><span class="v${isNeg(val) ? " neg" : ""}">${esc(val)}</span>` +
-         (canOpen ? `<button class="open" data-open="${i}" title="Abrir a fórmula deste componente embaixo">Rastrear ↓</button>` : "") + `</div>`;
+         (canOpen ? `<button class="open" data-open="${i}" title="Abrir este componente embaixo">${c.count > 1 ? "Abrir ↓" : "Rastrear ↓"}</button>` : "") + `</div>`;
   });
   return h + `</div>`;
 }
@@ -245,6 +251,10 @@ function onMessage(arg) {
     render(); grabFocus();
     $("ver").textContent = m.version === VERSION ? "v" + VERSION : `⚠ versão desatualizada (motor ${m.version || "antigo"}, popup ${VERSION}) — limpe o cache`;
     $("ver").classList.toggle("bad", m.version !== VERSION);
+  }
+  else if (m.type === "note") {
+    const n = $("note"); n.textContent = m.text; n.classList.add("show");
+    clearTimeout(V.noteTimer); V.noteTimer = setTimeout(() => n.classList.remove("show"), 3500);
   }
   else if (m.type === "sel") { V.active = m.pane; V.sel[m.pane] = m.index; render(); }
   else if (m.type === "error") $("panes").insertAdjacentHTML("afterbegin", `<div class="err">${esc(m.message)}</div>`);
