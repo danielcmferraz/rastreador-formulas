@@ -21,6 +21,10 @@
   .pane.top.solo { max-height: none; flex: 1; }
   .pane.bottom { flex: 1; border-top: 6px solid var(--soft); }
   .pane.act { border-left-color: #378add; }
+  .capx { display: flex; align-items: center; }
+  .x { margin-left: auto; border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 6px;
+       font: inherit; font-size: 11px; letter-spacing: 0; text-transform: none; padding: 1px 8px; cursor: pointer; }
+  .x:hover { color: var(--neg); border-color: var(--neg); }
   .cap { padding: 8px 16px 0; font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
   .head { padding: 6px 16px 10px; }
   .title { display: flex; align-items: baseline; gap: 10px; }
@@ -75,11 +79,11 @@
 </head>
 <body>
   <div id="panes"><div class="empty">Carregando…</div></div>
-  <div class="foot"><span>↓↑ navega · ⌘T abre embaixo · ↑ no topo volta à célula</span><span class="back" id="back" hidden>⌫ voltar</span><span class="ver" id="ver"></span></div>
+  <div class="foot"><span>↓↑ navega · ⌘T abre · ↑ no topo volta/fecha</span><span class="back" id="back" hidden></span><span class="ver" id="ver"></span></div>
 
 <script>
 "use strict";
-const VERSION = "2.6";
+const VERSION = "2.7";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isFormula = (f) => typeof f === "string" && f.startsWith("=");
@@ -124,7 +128,9 @@ function paneHtml(p, k) {
   const sel = V.sel[k];
   const base = splitAddress(cell.address).sheet;
   const sub = [cell.label ? cell.address : "", cell.colLabel || ""].filter(Boolean).join(" · ");
-  let h = `<div class="cap">${k === 0 ? "Fórmula original" : "Componente"}</div><div class="head">` +
+  let h = (k === 0 ? `<div class="cap">Fórmula original</div>`
+                   : `<div class="cap capx"><span>Componente</span><button class="x" title="Fechar esta parte (↑ na célula também fecha)">✕ Fechar</button></div>`) +
+    `<div class="head">` +
     `<div class="title"><span class="name" title="Ir para esta célula">${esc(cell.label || cell.address)}</span>` +
     `<span class="val${isNeg(cell.text) ? " neg" : ""}">${esc(cell.text === "" ? "—" : cell.text)}</span>` +
     `<button class="home${sel < 0 ? " here" : ""}" title="Voltar a seleção para esta célula (Home)">↩ Célula</button></div>` +
@@ -170,6 +176,7 @@ function render() {
     el.innerHTML = paneHtml(p, k);
     // ações no "mousedown": respondem já no primeiro clique, mesmo com o Excel em primeiro plano
     el.querySelectorAll(".open").forEach((b) => b.onmousedown = (ev) => { ev.preventDefault(); ev.stopPropagation(); post({ type: "drill", pane: k, index: +b.dataset.open }); });
+    el.querySelectorAll(".x").forEach((b) => b.onmousedown = (ev) => { ev.preventDefault(); ev.stopPropagation(); post({ type: "closeBottom" }); });
     el.querySelectorAll(".home, .name").forEach((b) => b.onmousedown = (ev) => { ev.preventDefault(); ev.stopPropagation(); goCell(k); });
     el.querySelectorAll(".row, .fr").forEach((r) => {
       const i = +r.dataset.i;
@@ -209,7 +216,11 @@ document.addEventListener("keydown", (e) => {
   const k = V.active, s = V.sel[k];
   if (e.metaKey && e.code === "KeyT") { if (s >= 0) post({ type: "drill", pane: k, index: s }); e.preventDefault(); return; }
   if (e.key === "ArrowDown") { focusComp(k, s + 1); e.preventDefault(); }
-  else if (e.key === "ArrowUp") { if (s <= 0) goCell(k); else focusComp(k, s - 1); e.preventDefault(); }
+  else if (e.key === "ArrowUp") {
+    if (k === 1 && s < 0) post({ type: "closeBottom" });
+    else if (s <= 0) goCell(k); else focusComp(k, s - 1);
+    e.preventDefault();
+  }
   else if (e.key === "Home") { goCell(k); e.preventDefault(); }
   else if (e.key === "Tab") { if (V.state && V.state.panes.length > 1) setActive(k === 0 ? 1 : 0); e.preventDefault(); }
   else if (e.key === "Enter") { if (s >= 0) post({ type: "drill", pane: k, index: s }); e.preventDefault(); }

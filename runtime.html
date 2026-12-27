@@ -10,7 +10,7 @@
 <script>
 "use strict";
 
-const VERSION = "2.6";
+const VERSION = "2.7";
 const POPUP_URL = new URL("popup.html?v=" + VERSION, location.href).href;
 const MAX_SUM_CELLS = 20000;
 
@@ -262,13 +262,22 @@ async function goCell(pane) {
   await selectAddr(p.cell.address);
 }
 
+async function closeBottom() {
+  if (S.panes.length < 2) return;
+  S.panes.length = 1; S.history = []; S.sel[1] = -1; S.active = 0;
+  sendState();
+  if (S.sel[0] >= 0) await highlight(0, S.sel[0]); else await goCell(0);   // volta para onde você estava em cima
+}
+
 /* ---------- atalhos que funcionam com o Excel em foco ---------- */
 function moveSel(delta) {
   if (!S.dialog || !S.panes.length) return;
   enqueue(async () => {
     const a = S.active, p = S.panes[a];
-    if (!p || !p.comps.length) return;
+    if (!p) return;
+    if (!p.comps.length && !(a === 1 && delta < 0)) return;
     const i = S.sel[a] + delta;
+    if (i < 0 && a === 1 && S.sel[1] === -1) { await closeBottom(); return; }   // ↑ na célula de baixo fecha a parte de baixo
     if (i < 0) await goCell(a);
     else await highlight(a, Math.min(i, p.comps.length - 1));
     send({ type: "sel", pane: a, index: S.sel[a] });
@@ -320,6 +329,7 @@ function onPopupMessage(arg) {
   else if (m.type === "cell") enqueue(() => goCell(m.pane));
   else if (m.type === "drill") enqueue(() => drill(m.pane, m.index));
   else if (m.type === "back") enqueue(back);
+  else if (m.type === "closeBottom") enqueue(closeBottom);
   else if (m.type === "close") closePopup(true);
 }
 
