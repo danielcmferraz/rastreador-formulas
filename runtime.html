@@ -10,13 +10,16 @@
 <script>
 "use strict";
 
-const POPUP_URL = new URL("popup.html", location.href).href;
+const VERSION = "2.6";
+const POPUP_URL = new URL("popup.html?v=" + VERSION, location.href).href;
 const MAX_SUM_CELLS = 20000;
 
 const S = {
   dialog: null,
   panes: [],         // [0] = fórmula original (fixa); [1] = componente aberto embaixo
   active: 0,         // parte que as setas controlam
+  sel: [-1, -1],     // componente destacado em cada parte (-1 = a própria célula)
+  expected: null,    // última célula que o add-in selecionou {sheet, r, c}; usada para entender ↑↓ no Excel
   history: [],       // conteúdos anteriores da parte de baixo (para voltar com Backspace)
   queue: Promise.resolve()
 };
@@ -202,7 +205,7 @@ async function buildPane(addr) {
     return { cell, comps };
   });
 }
-function sendState() { send({ type: "state", panes: S.panes, active: S.active, canBack: S.panes.length > 1 }); }
+function sendState() { send({ type: "state", panes: S.panes, active: S.active, sel: S.sel, canBack: S.panes.length > 1, version: VERSION }); }
 
 /* ---------- destacar um componente na planilha ---------- */
 async function selectAddr(addr) {
@@ -210,16 +213,73 @@ async function selectAddr(addr) {
     const { sheet, ref } = splitAddress(addr);
     const ws = sheetOf(ctx, sheet);
     ws.activate();
-    ws.getRange(ref).select();
+    const rg = ws.getRange(ref);
+    rg.select();
+    rg.load("rowIndex,columnIndex");
+    ws.load("name");
     await ctx.sync();
+    S.expected = { sheet: ws.name.toLowerCase(), r: rg.rowIndex, c: rg.columnIndex };
   });
+}
+
+/* ---------- ↑↓ apertadas no Excel (popup sem foco) ---------- */
+// Com o popup aberto, se a seleção do Excel andar uma linha para baixo/cima a partir da
+// célula que o add-in selecionou, trata como "próximo/anterior componente".
+let selTimer = null;
+function onExcelSelection() {
+  if (!S.dialog || !S.expected) return;
+  clearTimeout(selTimer);
+  selTimer = setTimeout(() => enqueue(async () => {
+    if (!S.expected) return;
+    const cur = await Excel.run(async (ctx) => {
+      const c = ctx.workbook.getActiveCell();
+      c.load("rowIndex,columnIndex");
+      c.worksheet.load("name");
+      await ctx.sync();
+      return { sheet: c.worksheet.name.toLowerCase(), r: c.rowIndex, c: c.columnIndex };
+    });
+    const e = S.expected;
+    if (cur.sheet === e.sheet && cur.r === e.r && cur.c === e.c) return;          // seleção feita pelo próprio add-in
+    if (cur.sheet === e.sheet && cur.c === e.c && cur.r === e.r + 1) return moveSel(+1);
+    if (cur.sheet === e.sheet && cur.c === e.c && cur.r === e.r - 1) return moveSel(-1);
+    S.expected = null;                                                            // você clicou em outro lugar
+  }), 60);
 }
 async function highlight(pane, i) {
   const p = S.panes[pane];
   const c = p && p.comps[i];
   S.active = pane;
+  S.sel[pane] = i;
   if (!c || !c.address) return;
   await selectAddr(c.address);
+}
+
+async function goCell(pane) {
+  const p = S.panes[pane];
+  if (!p) return;
+  S.active = pane;
+  S.sel[pane] = -1;
+  await selectAddr(p.cell.address);
+}
+
+/* ---------- atalhos que funcionam com o Excel em foco ---------- */
+function moveSel(delta) {
+  if (!S.dialog || !S.panes.length) return;
+  enqueue(async () => {
+    const a = S.active, p = S.panes[a];
+    if (!p || !p.comps.length) return;
+    const i = S.sel[a] + delta;
+    if (i < 0) await goCell(a);
+    else await highlight(a, Math.min(i, p.comps.length - 1));
+    send({ type: "sel", pane: a, index: S.sel[a] });
+  });
+}
+function backToOrigin() {
+  if (!S.dialog || !S.panes.length) return;
+  enqueue(async () => { await goCell(0); send({ type: "sel", pane: 0, index: -1 }); });
+}
+function asAction(fn) {
+  return (event) => { try { fn(); } catch (e) { console.error(e); } finally { if (event && typeof event.completed === "function") event.completed(); } };
 }
 
 /* ---------- abrir um componente na parte de baixo ---------- */
@@ -230,6 +290,7 @@ async function openBelow(addr) {
   if (S.panes[1]) S.history.push(S.panes[1]);
   S.panes[1] = pane;
   S.active = 1;
+  S.sel[1] = -1;
   sendState();
 }
 async function drill(pane, i) {
@@ -240,8 +301,8 @@ async function drill(pane, i) {
   await openBelow(c.address);
 }
 async function back() {
-  if (S.history.length) S.panes[1] = S.history.pop();
-  else if (S.panes.length > 1) { S.panes.length = 1; S.active = 0; }
+  if (S.history.length) { S.panes[1] = S.history.pop(); S.sel[1] = -1; }
+  else if (S.panes.length > 1) { S.panes.length = 1; S.active = 0; S.sel[1] = -1; }
   else return;
   sendState();
 }
@@ -250,9 +311,13 @@ async function back() {
 function onPopupMessage(arg) {
   let m;
   try { m = JSON.parse(arg.message); } catch (e) { return; }
-  if (m.type === "ready") enqueue(async () => { S.panes = [await buildPane(null)]; S.active = 0; S.history = []; sendState(); });
+  if (m.type === "ready") enqueue(async () => {
+    S.panes = [await buildPane(null)]; S.active = 0; S.sel = [-1, -1]; S.history = []; sendState();
+    await selectAddr(S.panes[0].cell.address);   // marca o ponto de partida para o primeiro ↓
+  });
   else if (m.type === "focus") enqueue(() => highlight(m.pane, m.index));
   else if (m.type === "pane") S.active = m.pane;
+  else if (m.type === "cell") enqueue(() => goCell(m.pane));
   else if (m.type === "drill") enqueue(() => drill(m.pane, m.index));
   else if (m.type === "back") enqueue(back);
   else if (m.type === "close") closePopup(true);
@@ -266,7 +331,7 @@ function openPopup() {
       if (r.status !== Office.AsyncResultStatus.Succeeded) { console.error(r.error); resolve(); return; }
       S.dialog = r.value;
       S.dialog.addEventHandler(Office.EventType.DialogMessageReceived, onPopupMessage);
-      S.dialog.addEventHandler(Office.EventType.DialogEventReceived, () => { S.dialog = null; });
+      S.dialog.addEventHandler(Office.EventType.DialogEventReceived, () => { S.dialog = null; S.expected = null; });
       resolve();
     });
   });
@@ -275,6 +340,7 @@ function closePopup(restore) {
   const origin = S.panes[0] && S.panes[0].cell.address;
   if (S.dialog) { try { S.dialog.close(); } catch (e) {} }
   S.dialog = null;
+  S.expected = null;
   if (restore && origin) enqueue(() => selectAddr(origin));   // volta a seleção para a célula onde você começou
 }
 
@@ -287,6 +353,7 @@ async function rastrear(event) {
     else enqueue(async () => {
       const cur = await Excel.run(async (ctx) => { const c = ctx.workbook.getActiveCell(); c.load("address"); await ctx.sync(); return c.address; });
       await openBelow(cur);
+      await selectAddr(cur);
     });
   } catch (e) { console.error(e); }
   finally { if (event && typeof event.completed === "function") event.completed(); }
@@ -294,7 +361,13 @@ async function rastrear(event) {
 
 Office.onReady(async () => {
   Office.actions.associate("AbrirPopup", rastrear);
+  Office.actions.associate("ProximoComponente", asAction(() => moveSel(+1)));
+  Office.actions.associate("ComponenteAnterior", asAction(() => moveSel(-1)));
+  Office.actions.associate("VoltarCelula", asAction(backToOrigin));
   try { await Office.addin.setStartupBehavior(Office.StartupBehavior.load); } catch (e) { console.warn(e); }
+  try {
+    await Excel.run(async (ctx) => { ctx.workbook.onSelectionChanged.add(onExcelSelection); await ctx.sync(); });
+  } catch (e) { console.warn(e); }
 });
 </script>
 </body>
